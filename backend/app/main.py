@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
+from app.api.tickets import router as tickets_router
 from app.core.config import settings
 
 app = FastAPI(title="Agentic AI Voice Support API")
@@ -17,6 +18,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+app.include_router(tickets_router)
 
 
 @app.get("/health")

@@ -43,7 +43,7 @@ def create_tables():
 @pytest.fixture(autouse=True)
 def clean_tables():
     with engine.begin() as conn:
-        conn.execute(text("TRUNCATE TABLE auth_sessions, users CASCADE"))
+        conn.execute(text("TRUNCATE TABLE auth_sessions, tickets, users CASCADE"))
     yield
 
 
