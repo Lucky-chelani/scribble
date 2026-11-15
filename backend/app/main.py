@@ -6,6 +6,7 @@ from app.api.calls import router as calls_router
 from app.api.tickets import router as tickets_router
 from app.api.transcripts import router as transcripts_router
 from app.core.config import settings
+from app.api.recordings import router as recordings_router
 
 app = FastAPI(title="Agentic AI Voice Support API")
 
@@ -23,7 +24,7 @@ app.include_router(auth_router)
 app.include_router(tickets_router)
 app.include_router(calls_router)
 app.include_router(transcripts_router)
-
+app.include_router(recordings_router)
 
 @app.get("/health")
 def health():

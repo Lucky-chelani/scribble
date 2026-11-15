@@ -13,6 +13,14 @@ class Settings(BaseSettings):
     test_database_url: str | None = None
     cors_origins: str = "http://localhost:5173"
 
+    s3_endpoint_url: str | None = None
+    s3_bucket: str | None = None
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    s3_region: str = "auto"
+    recording_url_expires_seconds: int = 900
+    recording_max_bytes: int = 104857600
+    
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         extra="ignore",
