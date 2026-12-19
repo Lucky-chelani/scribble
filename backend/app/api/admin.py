@@ -427,7 +427,8 @@ async def exotel_status_callback(
         or "in-progress"
     ).strip()
     caller_phone = str(
-        data.get("from")
+        data.get("contact_uri")
+        or data.get("from")
         or data.get("From")
         or data.get("caller_id")
         or data.get("phone")
@@ -460,6 +461,32 @@ async def exotel_status_callback(
             select(Ticket).order_by(Ticket.created_at.desc())
         )
 
+    # If Exotel sends post-call transcript_summary / sentiment / disposition, save CallAnalysis
+    transcript_summary = data.get("transcript_summary")
+    if transcript_summary and call is not None and ticket is not None:
+        from app.schemas.voice import CallAnalysisCreate
+        from app.services.voice_service import VoiceService
+
+        raw_sent = str(data.get("sentiment") or "neutral").lower()
+        sentiment_val = raw_sent if raw_sent in {"positive", "neutral", "negative"} else "neutral"
+        disp = str(data.get("disposition") or "").lower()
+        res_val = "escalated" if data.get("transfer_reason") or "escalat" in disp else (
+            "resolved" if "resolv" in disp or "complet" in disp else "unresolved"
+        )
+        VoiceService().save_analysis(
+            db,
+            call,
+            ticket,
+            CallAnalysisCreate(
+                summary=str(transcript_summary),
+                intent=ticket.category or "support",
+                sentiment=sentiment_val,  # type: ignore[arg-type]
+                resolution=res_val,  # type: ignore[arg-type]
+                escalation_reason=str(data.get("transfer_reason")) if data.get("transfer_reason") else None,
+                confidence=0.95,
+            ),
+        )
+
     if call is not None:
         payload_out = CallResponse.model_validate(call).model_dump(mode="json")
     else:
@@ -469,27 +496,30 @@ async def exotel_status_callback(
         }
 
     if ticket is not None:
-        payload_out.update(
-            {
-                "ticket_id": str(ticket.id),
-                "ticket_number": ticket.ticket_number,
-                "ticket_status": ticket.status,
-                "customer_name": ticket.guest_name or "Customer",
-                "original_query": ticket.original_query,
-                "category": ticket.category or "payment",
-            }
-        )
+        ticket_vars = {
+            "ticket_id": str(ticket.id),
+            "ticket_number": ticket.ticket_number,
+            "ticket_status": ticket.status,
+            "customer_name": ticket.guest_name or "Customer",
+            "original_query": ticket.original_query,
+            "category": ticket.category or "payment",
+        }
     else:
-        payload_out.update(
-            {
-                "ticket_number": "TKT-2026-00001",
-                "ticket_status": "open",
-                "customer_name": "Customer",
-                "original_query": "Payment deducted but order not created",
-                "category": "payment",
-            }
-        )
+        ticket_vars = {
+            "ticket_number": "TKT-2026-00001",
+            "ticket_status": "open",
+            "customer_name": "Customer",
+            "original_query": "Payment deducted but order not created",
+            "category": "payment",
+        }
 
+    payload_out.update(ticket_vars)
+    # Exotel Voice Agents requires http_code (int) in the webhook JSON response
+    payload_out["http_code"] = 200
+    payload_out["message"] = "success"
+    payload_out["session_constants"] = ticket_vars
+    payload_out["custom_params"] = ticket_vars
+    payload_out["entities"] = ticket_vars
     return payload_out
 
 
@@ -547,12 +577,18 @@ async def exotel_voicebot_converse_webhook(
         customer_text=user_text,
     )
     return {
+        "http_code": 200,
         "status": "ok",
         "reply_text": turn["reply_text"],
         "ticket_number": turn["ticket_number"],
         "ticket_status": turn["ticket_status"],
         "call_status": turn["call_status"],
         "should_end_call": turn["should_end_call"],
+        "session_constants": {
+            "reply_text": turn["reply_text"],
+            "ticket_number": turn["ticket_number"],
+            "ticket_status": turn["ticket_status"],
+        },
     }
 
 
