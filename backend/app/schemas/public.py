@@ -35,6 +35,7 @@ class PublicTicketCreate(BaseModel):
     guest_name: NameStr | None = None
     guest_email: EmailStr | None = None
     guest_phone: PhoneStr | None = None
+    auto_call: bool = True
     consent: bool = True
     consent_version: str = Field(default="v1.0", max_length=50)
 
@@ -54,6 +55,7 @@ class PublicTicketCreatedResponse(BaseModel):
     link_key: str
     private_url: str
     link_expires_at: datetime
+    auto_call: CallResponse | None = None
     created_at: datetime
 
 

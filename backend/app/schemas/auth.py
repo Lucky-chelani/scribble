@@ -6,6 +6,15 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 class SignupRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
+    name: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, min_length=7, max_length=30)
+
+
+class UserProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, min_length=7, max_length=30)
 
 
 class SignupResponse(BaseModel):

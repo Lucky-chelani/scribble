@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     voice_worker_secret: str | None = None
     default_model_version: str = "claude-opus-5.5-low"
     default_prompt_version: str = "v1.0"
+
+    auto_outbound_call_on_ticket: bool = True
+    exotel_sid: str | None = None
+    exotel_api_key: str | None = None
+    exotel_api_token: str | None = None
+    exotel_subdomain: str = "api.in.exotel.com"
+    exotel_caller_id: str | None = None
+    exotel_app_id: str | None = None
     
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",

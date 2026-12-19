@@ -12,6 +12,7 @@ from app.schemas.auth import (
     SignupRequest,
     SignupResponse,
     TokenResponse,
+    UserProfileUpdate,
     UserResponse,
 )
 from app.services.auth_service import (
@@ -33,7 +34,13 @@ auth_service = AuthService()
 )
 def signup(payload: SignupRequest, db: Session = Depends(get_db)):
     try:
-        user = auth_service.signup(db, payload.email, payload.password)
+        user = auth_service.signup(
+            db,
+            payload.email,
+            payload.password,
+            name=payload.name,
+            phone=payload.phone,
+        )
     except EmailAlreadyRegisteredError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -82,6 +89,21 @@ def refresh(payload: RefreshRequest, db: Session = Depends(get_db)):
 
 @router.get("/me", response_model=UserResponse)
 def me(current_user: User = Depends(get_current_user)):
+    return UserResponse.model_validate(current_user)
+
+
+@router.patch("/me", response_model=UserResponse)
+def update_me(
+    payload: UserProfileUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.name is not None:
+        current_user.name = payload.name.strip() or None
+    if payload.phone is not None:
+        current_user.phone = payload.phone.strip() or None
+    db.commit()
+    db.refresh(current_user)
     return UserResponse.model_validate(current_user)
 
 

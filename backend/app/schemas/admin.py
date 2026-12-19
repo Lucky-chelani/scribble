@@ -73,3 +73,8 @@ class OutboundCallRequest(BaseModel):
     customer_phone: str = Field(min_length=7, max_length=30)
     caller_id_series: Literal["1600", "1601", "140", "other"] = "1600"
     call_purpose: Literal["service", "promotional"] = "service"
+
+
+class ExotelStatusCallbackRequest(BaseModel):
+    provider_call_id: str = Field(min_length=1, max_length=255)
+    status: str = Field(min_length=1, max_length=60)

@@ -18,6 +18,7 @@ from app.models.user import User, UserRole
 from app.repositories.call_repository import CallRepository
 from app.repositories.ticket_repository import TicketRepository
 from app.schemas.call import CallCreate, CallResponse
+from app.services.telephony_service import TelephonyService
 from app.schemas.public import (
     LeadCreate,
     LeadResponse,
@@ -30,6 +31,7 @@ router = APIRouter(prefix="/api/public", tags=["Public"])
 
 tickets_repo = TicketRepository()
 calls_repo = CallRepository()
+telephony_service = TelephonyService()
 
 # Lightweight in-memory sliding-window rate limiter per IP (resets cleanly in tests)
 _RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
@@ -125,6 +127,16 @@ def create_public_ticket(
         consent_version=payload.consent_version,
     )
 
+    auto_call = None
+    if payload.auto_call and payload.guest_phone:
+        auto_call = telephony_service.auto_trigger_outbound_call(
+            db,
+            ticket=ticket,
+            phone_number=payload.guest_phone,
+            actor_id=None,
+            actor_type="guest",
+        )
+
     return PublicTicketCreatedResponse(
         id=ticket.id,
         ticket_number=ticket.ticket_number,
@@ -134,6 +146,7 @@ def create_public_ticket(
         link_key=raw_key,
         private_url=f"/tickets/{ticket.ticket_number}#key={raw_key}",
         link_expires_at=expires_at,
+        auto_call=auto_call,
         created_at=ticket.created_at,
     )
 

@@ -475,3 +475,69 @@ def test_exotel_telephony_websocket(client):
         ws.send_json({"event": "stop"})
         stopped = ws.receive_json()
         assert stopped["event"] == "stopped"
+
+
+def test_auto_outbound_call_on_public_and_authenticated_ticket_creation(client, db_session):
+    # 1. Public guest ticket with guest_phone -> auto-triggers outbound phone call
+    pub_r = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": QUERY,
+            "category": "payment",
+            "guest_name": "Karan Verma",
+            "guest_phone": "+919899887766",
+            "consent": True,
+        },
+    )
+    assert pub_r.status_code == 201, pub_r.text
+    pub_body = pub_r.json()
+    assert pub_body["auto_call"] is not None
+    assert pub_body["auto_call"]["transport"] == "phone"
+    assert pub_body["auto_call"]["masked_number"] == "******7766"
+    assert pub_body["auto_call"]["provider_call_id"].startswith("exotel-auto-")
+    provider_call_id = pub_body["auto_call"]["provider_call_id"]
+
+    # Exotel status callback updates the auto-triggered call status
+    cb_r = client.post(
+        "/api/telephony/exotel/status-callback",
+        json={"provider_call_id": provider_call_id, "status": "in-progress"},
+    )
+    assert cb_r.status_code == 200, cb_r.text
+    assert cb_r.json()["status"] == "in_progress"
+    assert cb_r.json()["started_at"] is not None
+
+    cb_end = client.post(
+        "/api/telephony/exotel/status-callback",
+        json={"provider_call_id": provider_call_id, "status": "completed"},
+    )
+    assert cb_end.status_code == 200, cb_end.text
+    assert cb_end.json()["status"] == "completed"
+    assert cb_end.json()["end_reason"] == "completed"
+
+    # 2. Authenticated customer ticket with phone -> auto-triggers outbound phone call
+    _, user_headers = make_user(client, db_session, "autocall_user@example.com")
+    auth_r = client.post(
+        "/api/tickets",
+        headers=user_headers,
+        json={
+            "original_query": QUERY,
+            "category": "payment",
+            "phone": "+919812345678",
+        },
+    )
+    assert auth_r.status_code == 201, auth_r.text
+    auth_body = auth_r.json()
+    assert auth_body["auto_call"] is not None
+    assert auth_body["auto_call"]["transport"] == "phone"
+    assert auth_body["auto_call"]["masked_number"] == "******5678"
+    assert auth_body["auto_call"]["provider_call_id"].startswith("exotel-auto-")
+
+    # Subsequent ticket by same user (whose phone is now saved on profile) also auto-triggers call!
+    auth_r2 = client.post(
+        "/api/tickets",
+        headers=user_headers,
+        json={"original_query": "Second issue with my payment refund"},
+    )
+    assert auth_r2.status_code == 201, auth_r2.text
+    assert auth_r2.json()["auto_call"] is not None
+    assert auth_r2.json()["auto_call"]["masked_number"] == "******5678"

@@ -40,7 +40,15 @@ class AuthService:
         self.users = UserRepository()
         self.sessions = AuthSessionRepository()
 
-    def signup(self, db: Session, email: str, password: str) -> User:
+    def signup(
+        self,
+        db: Session,
+        email: str,
+        password: str,
+        *,
+        name: str | None = None,
+        phone: str | None = None,
+    ) -> User:
         email = email.strip().lower()
 
         if self.users.get_by_email(db, email):
@@ -51,6 +59,8 @@ class AuthService:
                 db=db,
                 email=email,
                 password_hash=hash_password(password),
+                name=name,
+                phone=phone,
             )
         except IntegrityError:
             # Do requests ek saath aayein to DB ka UNIQUE constraint rokta hai.

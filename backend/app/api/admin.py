@@ -33,16 +33,19 @@ from app.schemas.admin import (
     AdminTicketListResponse,
     AdminTicketUpdate,
     AnalyticsOverviewResponse,
+    ExotelStatusCallbackRequest,
     OutboundCallRequest,
     TicketEventResponse,
 )
 from app.schemas.call import CallResponse
 from app.schemas.ticket import TicketResponse
+from app.services.telephony_service import TelephonyService
 
 router = APIRouter(tags=["Admin & Telephony"])
 
 tickets_repo = TicketRepository()
 calls_repo = CallRepository()
+telephony_service = TelephonyService()
 
 
 def _resolve_ticket(db: Session, identifier: str) -> Ticket:
@@ -366,6 +369,27 @@ def admin_create_outbound_call(
     )
     db.commit()
     db.refresh(call)
+    return call
+
+
+@router.post(
+    "/api/telephony/exotel/status-callback",
+    response_model=CallResponse,
+)
+def exotel_status_callback(
+    payload: ExotelStatusCallbackRequest,
+    db: Session = Depends(get_db),
+):
+    call = telephony_service.handle_status_webhook(
+        db,
+        provider_call_id=payload.provider_call_id,
+        exotel_status=payload.status,
+    )
+    if call is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Call not found for provider_call_id",
+        )
     return call
 
 

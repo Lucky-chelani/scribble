@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ticket import Ticket
 from app.repositories.ticket_repository import TicketRepository
+from app.services.telephony_service import TelephonyService
 
 
 class TicketNotFoundError(Exception):
@@ -14,6 +15,7 @@ class TicketService:
 
     def __init__(self):
         self.repo = TicketRepository()
+        self.telephony = TelephonyService()
 
     def create_ticket(
         self,
@@ -21,6 +23,10 @@ class TicketService:
         user_id: UUID,
         original_query: str,
         category: str | None,
+        *,
+        phone: str | None = None,
+        user_phone: str | None = None,
+        auto_call: bool = True,
     ) -> Ticket:
         query = original_query.strip()
         if not query:
@@ -28,12 +34,27 @@ class TicketService:
 
         clean_category = category.strip().lower() if category else None
 
-        return self.repo.create(
+        ticket = self.repo.create(
             db,
             user_id=user_id,
             original_query=query,
             category=clean_category or None,
         )
+
+        target_phone = phone or user_phone
+        if auto_call and target_phone:
+            outbound = self.telephony.auto_trigger_outbound_call(
+                db,
+                ticket=ticket,
+                phone_number=target_phone,
+                actor_id=user_id,
+                actor_type="customer",
+            )
+            ticket.auto_call = outbound  # type: ignore[attr-defined]
+        else:
+            ticket.auto_call = None  # type: ignore[attr-defined]
+
+        return ticket
 
     def list_tickets(
         self, db: Session, user_id: UUID, limit: int, offset: int

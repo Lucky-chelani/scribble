@@ -9,7 +9,8 @@ This document is the complete handoff guide for the **Frontend / UI Team** to co
 | Environment | Base URL | Swagger / OpenAPI Docs |
 |---|---|---|
 | **Local Development** | `http://localhost:8000` | `http://localhost:8000/docs` |
-| **Hosted (Render)** | `https://sunosewaai.onrender.com` | `https://sunosewaai.onrender.com/docs` |
+| **Hosted (Render — Complete AI Agent Backend)** | `https://sunosewaai-backend.onrender.com` | `https://sunosewaai-backend.onrender.com/docs` |
+| **Legacy Render (`vedanshi` branch)** | `https://sunosewaai.onrender.com` | `https://sunosewaai.onrender.com/docs` |
 
 ### Allowed CORS Methods & Headers
 - **Methods**: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`
@@ -48,6 +49,7 @@ This document is the complete handoff guide for the **Frontend / UI Team** to co
     "guest_name": "Riya Sharma",
     "guest_email": "riya@example.com",
     "guest_phone": "+919876543210",
+    "auto_call": true,
     "consent": true,
     "consent_version": "v1.0"
   }
@@ -63,9 +65,27 @@ This document is the complete handoff guide for the **Frontend / UI Team** to co
     "link_key": "8xYz...32_byte_secret_key",
     "private_url": "/tickets/TKT-2026-00001#key=8xYz...32_byte_secret_key",
     "link_expires_at": "2027-01-18T16:30:00Z",
+    "auto_call": {
+      "id": "15bc3e7e-f927-4138-ab3f-340c3f8b0ece",
+      "ticket_id": "ddb2aaeb-1593-4959-abe1-4cf7e6e27226",
+      "status": "created",
+      "transport": "phone",
+      "current_step": "greet_and_notify",
+      "provider_call_id": "exotel-auto-a1b2c3d4e5f6",
+      "masked_number": "******3210",
+      "end_reason": null,
+      "model_version": "claude-opus-5.5-low",
+      "prompt_version": "v1.0",
+      "started_at": null,
+      "ended_at": null,
+      "created_at": "2026-12-19T16:30:00Z"
+    },
     "created_at": "2026-12-19T16:30:00Z"
   }
   ```
+- **Automatic Outbound Phone Call Behavior**:
+  - Whenever `guest_phone` is provided on `POST /api/public/tickets` (or `phone` / user profile `phone` on `POST /api/tickets`) with `auto_call: true` (the default), the backend **automatically initiates an outbound phone call** to the customer's number (`transport: "phone"`, `masked_number: "******3210"`) and returns the call object inside `auto_call`!
+  - Pass `auto_call: false` only if the visitor explicitly chose browser-only support without a phone call.
 - **What the UI must do:**
   1. Start with empty form fields (do not pre-fill sample text).
   2. Require the consent checkbox before enabling submit.
@@ -326,7 +346,7 @@ Copy this file into `frontend/src/apiClient.js` to connect your React components
 
 ```javascript
 const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+  import.meta.env.VITE_API_BASE_URL || "https://sunosewaai-backend.onrender.com";
 
 export function getTicketKeyFromHash() {
   const raw = window.location.hash.replace(/^#/, "");
@@ -423,11 +443,16 @@ export const api = {
     }
   },
 
-  // Customer tickets & calls
-  createTicket: (original_query, category = null) =>
+  // Customer tickets & calls (passes optional phone to auto-trigger outbound call)
+  createTicket: (original_query, category = null, phone = null, auto_call = true) =>
     request("/api/tickets", {
       method: "POST",
-      body: { original_query, category },
+      body: { original_query, category, phone, auto_call },
+    }),
+  updateProfile: (payload) =>
+    request("/api/auth/me", {
+      method: "PATCH",
+      body: payload,
     }),
   listTickets: (limit = 20, offset = 0) =>
     request(`/api/tickets?limit=${limit}&offset=${offset}`),

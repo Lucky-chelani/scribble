@@ -25,8 +25,17 @@ def create_ticket(
     current_user: User = Depends(get_current_user),
 ):
     try:
+        if payload.phone and not current_user.phone:
+            current_user.phone = payload.phone.strip()
+            db.commit()
         return service.create_ticket(
-            db, current_user.id, payload.original_query, payload.category
+            db,
+            current_user.id,
+            payload.original_query,
+            payload.category,
+            phone=payload.phone,
+            user_phone=current_user.phone,
+            auto_call=payload.auto_call,
         )
     except ValueError as exc:
         raise HTTPException(
