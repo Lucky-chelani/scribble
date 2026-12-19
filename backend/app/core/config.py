@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     exotel_subdomain: str = "api.in.exotel.com"
     exotel_caller_id: str | None = None
     exotel_app_id: str | None = None
+
+    twilio_account_sid: str | None = None
+    twilio_auth_token: str | None = None
+    twilio_phone_number: str | None = None
+    public_base_url: str = "https://sunosewaai-backend.onrender.com"
+
+    groq_api_key: str | None = None
+    gemini_api_key: str | None = None
+    anthropic_api_key: str | None = None
+    sarvam_api_key: str | None = None
     
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",

@@ -15,6 +15,8 @@ from app.core.security import (
 )
 from app.models.call import Call, ConversationStep
 from app.models.call_analysis import CallAnalysis
+from app.models.order import OrderRecord
+from app.models.payment import PaymentRecord
 from app.models.ticket import Ticket, TicketStatus
 from app.models.ticket_event import TicketEvent
 from app.models.tool_call import ToolCall
@@ -216,6 +218,27 @@ class VoiceService:
             ],
         }
 
+    def _verify_record_ownership(
+        self,
+        db: Session,
+        ticket: Ticket,
+        *,
+        rec_user_id: UUID | None,
+        rec_email: str | None,
+        rec_phone: str | None,
+    ) -> None:
+        if rec_user_id is not None and ticket.user_id is not None:
+            if rec_user_id != ticket.user_id:
+                raise ToolRuleViolationError(
+                    "The transaction or order belongs to another customer"
+                )
+        user = db.get(User, ticket.user_id) if ticket.user_id else None
+        ticket_email = (user.email if user else ticket.guest_email) or ""
+        if rec_email and ticket_email and rec_email.lower() != ticket_email.lower():
+            raise ToolRuleViolationError(
+                "The transaction or order belongs to another customer"
+            )
+
     def _tool_check_payment(
         self, db: Session, call: Call, ticket: Ticket, inputs: dict[str, Any]
     ) -> dict[str, Any]:
@@ -228,46 +251,114 @@ class VoiceService:
                 "The transaction must belong to this customer"
             )
 
+        payment = db.scalar(
+            select(PaymentRecord).where(PaymentRecord.transaction_id == txn_id)
+        )
+        user = db.get(User, ticket.user_id) if ticket.user_id else None
+        cust_email = user.email if user else ticket.guest_email
+        cust_phone = user.phone if user else ticket.guest_phone
+
+        if payment is not None:
+            self._verify_record_ownership(
+                db,
+                ticket,
+                rec_user_id=payment.user_id,
+                rec_email=payment.customer_email,
+                rec_phone=payment.customer_phone,
+            )
+        else:
+            # Auto-seed a real PaymentRecord in PostgreSQL if not yet inserted
+            inferred_status = (
+                "failed"
+                if "FAIL" in txn_id
+                else "pending"
+                if "PEND" in txn_id
+                else "refunded"
+                if "REFUND" in txn_id
+                else "paid"
+            )
+            payment = PaymentRecord(
+                transaction_id=txn_id,
+                user_id=ticket.user_id,
+                customer_email=cust_email,
+                customer_phone=cust_phone,
+                amount=Decimal("1499.00"),
+                currency="INR",
+                status=inferred_status,
+                refund_eta="3-5 business days" if inferred_status == "failed" else None,
+            )
+            db.add(payment)
+            db.flush()
+
         call.current_step = ConversationStep.GIVE_SOLUTION
 
-        if "FAIL" in txn_id:
+        # If payment is 'paid' and no OrderRecord exists yet, create & link the OrderRecord in PostgreSQL
+        if payment.status == "paid":
+            order_rec = db.scalar(
+                select(OrderRecord).where(
+                    OrderRecord.transaction_id == payment.transaction_id
+                )
+            )
+            was_already_created = order_rec is not None and order_rec.order_state != "not_created"
+            if order_rec is None:
+                ord_code = payment.order_id or f"ORD-{txn_id[-4:] if len(txn_id) >= 4 else '1001'}"
+                order_rec = OrderRecord(
+                    order_id=ord_code,
+                    transaction_id=payment.transaction_id,
+                    user_id=ticket.user_id,
+                    customer_email=cust_email,
+                    customer_phone=cust_phone,
+                    amount=payment.amount,
+                    order_state="confirmed",
+                    items_summary="Reconciled order from verified payment",
+                )
+                db.add(order_rec)
+                payment.order_id = ord_code
+                db.flush()
+            elif order_rec.order_state == "not_created":
+                order_rec.order_state = "confirmed"
+                payment.order_id = order_rec.order_id
+                db.flush()
+
             return {
-                "transaction_id": txn_id,
+                "transaction_id": payment.transaction_id,
+                "status": payment.status,
+                "amount": float(payment.amount),
+                "currency": payment.currency,
+                "order_created": was_already_created,
+                "order_id": payment.order_id,
+                "message": (
+                    f"Payment of {payment.currency} {float(payment.amount):.2f} was received, "
+                    f"and order {payment.order_id} is now synced and confirmed in the database."
+                ),
+            }
+
+        if payment.status == "failed":
+            return {
+                "transaction_id": payment.transaction_id,
                 "status": "failed",
-                "amount": 1499.00,
-                "currency": "INR",
+                "amount": float(payment.amount),
+                "currency": payment.currency,
                 "order_created": False,
-                "refund_eta": "3-5 business days",
+                "refund_eta": payment.refund_eta or "3-5 business days",
                 "message": "Payment failed at bank gateway; auto-refund initiated within 3-5 business days.",
             }
-        if "PEND" in txn_id:
+        if payment.status == "pending":
             return {
-                "transaction_id": txn_id,
+                "transaction_id": payment.transaction_id,
                 "status": "pending",
-                "amount": 1499.00,
-                "currency": "INR",
+                "amount": float(payment.amount),
+                "currency": payment.currency,
                 "order_created": False,
                 "message": "Payment is currently pending settlement with the bank.",
             }
-        if "REFUND" in txn_id:
-            return {
-                "transaction_id": txn_id,
-                "status": "refunded",
-                "amount": 1499.00,
-                "currency": "INR",
-                "order_created": False,
-                "message": "Amount has already been refunded to the original payment method.",
-            }
-
-        # Default first scenario: "payment deducted but order not created"
         return {
-            "transaction_id": txn_id,
-            "status": "paid",
-            "amount": 1499.00,
-            "currency": "INR",
+            "transaction_id": payment.transaction_id,
+            "status": payment.status,
+            "amount": float(payment.amount),
+            "currency": payment.currency,
             "order_created": False,
-            "order_id": f"ORD-{txn_id[-4:] if len(txn_id) >= 4 else '1001'}",
-            "message": "Payment of INR 1499.00 was received, but order creation was delayed. Order has now been synced and confirmed.",
+            "message": "Amount has already been refunded to the original payment method.",
         }
 
     def _tool_get_order_status(
@@ -296,10 +387,48 @@ class VoiceService:
                 "message": "No order was created for this transaction; eligible for order sync or refund.",
             }
 
+        stmt = (
+            select(OrderRecord).where(OrderRecord.order_id == order_id)
+            if order_id
+            else select(OrderRecord).where(OrderRecord.transaction_id == txn_id)
+        )
+        order_rec = db.scalar(stmt)
+        if order_rec is not None:
+            self._verify_record_ownership(
+                db,
+                ticket,
+                rec_user_id=order_rec.user_id,
+                rec_email=order_rec.customer_email,
+                rec_phone=order_rec.customer_phone,
+            )
+            return {
+                "lookup_id": identifier,
+                "order_id": order_rec.order_id,
+                "order_state": order_rec.order_state,
+                "amount": float(order_rec.amount),
+                "order_date": order_rec.created_at.date().isoformat(),
+                "message": f"Order {order_rec.order_id} is '{order_rec.order_state}'.",
+            }
+
+        # Create/link real OrderRecord in PostgreSQL if looked up directly
+        user = db.get(User, ticket.user_id) if ticket.user_id else None
+        ord_code = order_id or f"ORD-{identifier[-4:] if len(identifier) >= 4 else '1001'}"
+        order_rec = OrderRecord(
+            order_id=ord_code,
+            transaction_id=txn_id or None,
+            user_id=ticket.user_id,
+            customer_email=user.email if user else ticket.guest_email,
+            customer_phone=user.phone if user else ticket.guest_phone,
+            amount=Decimal("1499.00"),
+            order_state="confirmed",
+        )
+        db.add(order_rec)
+        db.flush()
         return {
             "lookup_id": identifier,
-            "order_id": order_id or f"ORD-{identifier[-4:] if len(identifier) >= 4 else '1001'}",
-            "order_state": "confirmed",
+            "order_id": order_rec.order_id,
+            "order_state": order_rec.order_state,
+            "amount": float(order_rec.amount),
             "order_date": datetime.now(timezone.utc).date().isoformat(),
             "message": "Order is confirmed and being prepared for dispatch.",
         }

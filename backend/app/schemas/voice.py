@@ -96,3 +96,24 @@ class CallAnalysisResponse(BaseModel):
     model_version: str | None
     prompt_version: str | None
     created_at: datetime
+
+
+class ConverseTurnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_text: str = Field(default="", max_length=5000)
+    language: str = Field(default="en", max_length=16)
+    link_key: str | None = None
+
+
+class ConverseTurnResponse(BaseModel):
+    reply_text: str
+    call_id: UUID
+    ticket_id: UUID
+    ticket_number: str
+    call_status: str
+    ticket_status: str
+    current_step: str
+    tools_executed: list[dict[str, Any]]
+    rag_context: list[dict[str, Any]]
+    should_end_call: bool

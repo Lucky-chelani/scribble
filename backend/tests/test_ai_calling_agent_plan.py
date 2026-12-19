@@ -541,3 +541,84 @@ def test_auto_outbound_call_on_public_and_authenticated_ticket_creation(client, 
     assert auth_r2.status_code == 201, auth_r2.text
     assert auth_r2.json()["auto_call"] is not None
     assert auth_r2.json()["auto_call"]["masked_number"] == "******5678"
+
+
+def test_rag_knowledge_and_live_conversational_ai_flow(client, db_session):
+    # 1. Public RAG search retrieves relevant SOP chunks
+    rag_r = client.get("/api/public/rag/search?q=payment+deducted+order+not+created&category=payment")
+    assert rag_r.status_code == 200, rag_r.text
+    rag_items = rag_r.json()["items"]
+    assert len(rag_items) >= 1
+    assert "SOP-01" in rag_items[0]["title"]
+
+    # 2. Staff can add a custom knowledge base chunk
+    _, staff_headers = make_user(
+        client, db_session, "kb_staff@example.com", role=UserRole.AGENT
+    )
+    kb_add = client.post(
+        "/api/admin/knowledge",
+        headers=staff_headers,
+        json={
+            "title": "SOP-06: Instant UPI Cashback Policy",
+            "category": "payment",
+            "content": "UPI cashback is credited within 2 hours of order confirmation.",
+            "keywords": "upi cashback, reward",
+        },
+    )
+    assert kb_add.status_code == 201, kb_add.text
+
+    # 3. Raise guest ticket (auto-creates call) and converse end-to-end with the RAG AI agent
+    t_resp = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": QUERY,
+            "category": "payment",
+            "guest_name": "Neha Gupta",
+            "guest_phone": "+919876501234",
+            "consent": True,
+        },
+    ).json()
+    call_id = t_resp["auto_call"]["id"]
+    link_key = t_resp["link_key"]
+
+    # Turn 1: Opening greeting (__start__) -> runs get_customer, greets user, asks for TXN ID
+    turn1 = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "__start__"},
+    )
+    assert turn1.status_code == 200, turn1.text
+    t1_body = turn1.json()
+    assert "Neha Gupta" in t1_body["reply_text"]
+    assert t1_body["call_status"] == "in_progress"
+    assert len(t1_body["rag_context"]) >= 1
+
+    # Turn 2: Customer shares Transaction ID TXN-5544 -> AI runs check_payment & get_order_status
+    turn2 = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "Mera transaction ID TXN-5544 hai, paisa kat gaya"},
+    )
+    assert turn2.status_code == 200, turn2.text
+    t2_body = turn2.json()
+    assert "TXN-5544" in t2_body["reply_text"]
+    assert "ORD-5544" in t2_body["reply_text"]
+    tool_names = [t["tool_name"] for t in t2_body["tools_executed"]]
+    assert "check_payment" in tool_names
+
+    # Turn 3: Customer confirms ("Haan thank you") -> AI runs create_resolution, resolves ticket, ends call, saves analysis
+    turn3 = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "Haan ji thank you, resolved kar do"},
+    )
+    assert turn3.status_code == 200, turn3.text
+    t3_body = turn3.json()
+    assert t3_body["ticket_status"] == "resolved"
+    assert t3_body["call_status"] == "completed"
+    assert t3_body["should_end_call"] is True
+
+    # 4. Verify Twilio TwiML voice webhook also works
+    tw_r = client.post(f"/api/telephony/twilio/voice?call_id={call_id}")
+    assert tw_r.status_code == 200
+    assert "<Response>" in tw_r.text and "<Gather" in tw_r.text

@@ -18,6 +18,7 @@ from app.models.user import User, UserRole
 from app.repositories.call_repository import CallRepository
 from app.repositories.ticket_repository import TicketRepository
 from app.schemas.call import CallCreate, CallResponse
+from app.services.rag_service import RAGService
 from app.services.telephony_service import TelephonyService
 from app.schemas.public import (
     LeadCreate,
@@ -32,6 +33,7 @@ router = APIRouter(prefix="/api/public", tags=["Public"])
 tickets_repo = TicketRepository()
 calls_repo = CallRepository()
 telephony_service = TelephonyService()
+rag_service = RAGService()
 
 # Lightweight in-memory sliding-window rate limiter per IP (resets cleanly in tests)
 _RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
@@ -257,3 +259,15 @@ def create_lead(
     db.commit()
     db.refresh(lead)
     return lead
+
+
+@router.get("/rag/search")
+def public_rag_search(
+    q: str = Query(..., min_length=2, max_length=500),
+    category: str | None = Query(default=None),
+    top_k: int = Query(default=3, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """Searches the RAG knowledge base and returns the top-K relevant support SOP chunks."""
+    items = rag_service.retrieve(db, q, category=category, top_k=top_k)
+    return {"query": q, "items": items}

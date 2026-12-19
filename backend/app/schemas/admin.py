@@ -78,3 +78,86 @@ class OutboundCallRequest(BaseModel):
 class ExotelStatusCallbackRequest(BaseModel):
     provider_call_id: str = Field(min_length=1, max_length=255)
     status: str = Field(min_length=1, max_length=60)
+
+
+class KnowledgeChunkCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=3, max_length=255)
+    category: str = Field(default="general", max_length=100)
+    content: str = Field(min_length=10, max_length=10000)
+    keywords: str | None = Field(default=None, max_length=500)
+
+
+class KnowledgeChunkResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    title: str
+    category: str
+    content: str
+    keywords: str | None
+    created_at: datetime
+
+
+class PaymentRecordCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: str = Field(min_length=3, max_length=64)
+    user_id: UUID | None = None
+    customer_email: str | None = Field(default=None, max_length=255)
+    customer_phone: str | None = Field(default=None, max_length=30)
+    amount: float = Field(gt=0)
+    currency: str = Field(default="INR", max_length=10)
+    status: Literal["paid", "failed", "pending", "refunded"] = "paid"
+    payment_method: str = Field(default="upi", max_length=50)
+    order_id: str | None = Field(default=None, max_length=64)
+    refund_eta: str | None = Field(default=None, max_length=100)
+
+
+class PaymentRecordResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    transaction_id: str
+    user_id: UUID | None
+    customer_email: str | None
+    customer_phone: str | None
+    amount: float
+    currency: str
+    status: str
+    payment_method: str
+    order_id: str | None
+    refund_eta: str | None
+    created_at: datetime
+
+
+class OrderRecordCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: str = Field(min_length=3, max_length=64)
+    transaction_id: str | None = Field(default=None, max_length=64)
+    user_id: UUID | None = None
+    customer_email: str | None = Field(default=None, max_length=255)
+    customer_phone: str | None = Field(default=None, max_length=30)
+    amount: float = Field(gt=0)
+    order_state: Literal[
+        "not_created", "confirmed", "processing", "shipped", "delivered", "cancelled"
+    ] = "confirmed"
+    items_summary: str | None = Field(default=None, max_length=2000)
+
+
+class OrderRecordResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    order_id: str
+    transaction_id: str | None
+    user_id: UUID | None
+    customer_email: str | None
+    customer_phone: str | None
+    amount: float
+    order_state: str
+    items_summary: str | None
+    created_at: datetime
+    updated_at: datetime

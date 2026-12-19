@@ -63,7 +63,7 @@ def clean_tables():
             conn.execute(
                 text(
                     "TRUNCATE TABLE auth_sessions, recordings, transcript_segments, transcripts, "
-                    "call_analysis, tool_calls, ticket_events, calls, tickets, leads, users CASCADE"
+                    "call_analysis, tool_calls, ticket_events, calls, tickets, leads, knowledge_chunks, payments, orders, users CASCADE"
                 )
             )
         else:
@@ -78,6 +78,9 @@ def clean_tables():
                 "calls",
                 "tickets",
                 "leads",
+                "knowledge_chunks",
+                "payments",
+                "orders",
                 "users",
             ]:
                 conn.execute(text(f"DELETE FROM {tbl}"))

@@ -16,12 +16,15 @@ from app.models.user import User, UserRole
 from app.schemas.voice import (
     CallAnalysisCreate,
     CallAnalysisResponse,
+    ConverseTurnRequest,
+    ConverseTurnResponse,
     ToolCallListResponse,
     ToolCallRequest,
     ToolCallResponse,
     VoiceSessionRequest,
     VoiceSessionResponse,
 )
+from app.services.rag_service import RAGService
 from app.services.voice_service import (
     AnalysisNotFoundError,
     ToolInputValidationError,
@@ -32,6 +35,7 @@ from app.services.voice_service import (
 router = APIRouter(tags=["Voice & Agent Tools"])
 
 service = VoiceService()
+rag_service = RAGService()
 
 
 def _get_call_and_ticket_or_404(
@@ -203,3 +207,36 @@ def get_call_analysis(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Call analysis not found",
         )
+
+
+@router.post(
+    "/api/calls/{call_id}/converse",
+    response_model=ConverseTurnResponse,
+)
+def converse_with_ai_agent(
+    call_id: UUID,
+    payload: ConverseTurnRequest,
+    key: str | None = Query(default=None),
+    x_ticket_key: str | None = Header(default=None),
+    current_user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    """Live conversational turn: retrieves RAG context + ticket context, executes backend tools, and returns the AI's spoken reply."""
+    call, ticket = _get_call_and_ticket_or_404(db, call_id)
+    provided_key = payload.link_key or x_ticket_key or key
+
+    # Allow either a valid ticket link_key OR an authenticated user/session/staff token
+    if current_user is None and not provided_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+    verify_ticket_link_or_user(ticket, provided_key, current_user)
+
+    return rag_service.converse_turn(
+        db,
+        call=call,
+        ticket=ticket,
+        customer_text=payload.customer_text,
+        language=payload.language,
+    )

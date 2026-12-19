@@ -25,10 +25,48 @@ def normalize_phone(phone: str | None) -> str | None:
 
 
 class TelephonyService:
-    """Manages automatic and manual outbound phone calls via Exotel (with sandbox simulation fallback)."""
+    """Manages automatic and manual outbound phone calls via Exotel or Twilio (with sandbox simulation fallback)."""
 
-    def _place_exotel_call(self, customer_phone: str, ticket_number: str) -> str:
-        """Calls Exotel Outbound API if configured, otherwise returns a simulated provider_call_id."""
+    def _place_outbound_call(
+        self, customer_phone: str, ticket_number: str, call_id: UUID
+    ) -> str:
+        """Calls Twilio or Exotel Outbound API if configured, otherwise returns a simulated provider_call_id."""
+        # 1. Twilio Free-Trial / Production Outbound Voice Call (uses TwiML <Gather input="speech"> + RAG AI)
+        if (
+            settings.twilio_account_sid
+            and settings.twilio_auth_token
+            and settings.twilio_phone_number
+        ):
+            twilio_url = (
+                f"https://api.twilio.com/2010-04-01/Accounts/"
+                f"{settings.twilio_account_sid}/Calls.json"
+            )
+            webhook_url = (
+                f"{settings.public_base_url.rstrip('/')}/api/telephony/twilio/voice"
+                f"?call_id={call_id}"
+            )
+            try:
+                with httpx.Client(timeout=10.0) as client:
+                    resp = client.post(
+                        twilio_url,
+                        auth=(
+                            settings.twilio_account_sid,
+                            settings.twilio_auth_token,
+                        ),
+                        data={
+                            "To": customer_phone,
+                            "From": settings.twilio_phone_number,
+                            "Url": webhook_url,
+                        },
+                    )
+                    if resp.status_code in (200, 201):
+                        sid = resp.json().get("sid")
+                        if sid:
+                            return sid
+            except Exception:
+                pass
+
+        # 2. Exotel Outbound Voice Call
         if (
             settings.exotel_sid
             and settings.exotel_api_key
@@ -79,10 +117,14 @@ class TelephonyService:
         if not clean_phone or not settings.auto_outbound_call_on_ticket:
             return None
 
-        provider_call_id = self._place_exotel_call(clean_phone, ticket.ticket_number)
+        call_id = uuid.uuid4()
+        provider_call_id = self._place_outbound_call(
+            clean_phone, ticket.ticket_number, call_id
+        )
         masked = mask_phone(clean_phone)
 
         call = Call(
+            id=call_id,
             ticket_id=ticket.id,
             transport=CallTransport.PHONE,
             status=CallStatus.CREATED,

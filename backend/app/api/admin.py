@@ -4,11 +4,16 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from decimal import Decimal
+from xml.sax.saxutils import escape as xml_escape
+
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
     Query,
+    Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
     status,
@@ -21,6 +26,8 @@ from app.core.security import mask_phone
 from app.database.session import get_db
 from app.models.call import Call, CallTransport
 from app.models.call_analysis import CallAnalysis
+from app.models.order import OrderRecord
+from app.models.payment import PaymentRecord
 from app.models.recording import Recording
 from app.models.ticket import Ticket, TicketStatus
 from app.models.ticket_event import TicketEvent
@@ -34,11 +41,18 @@ from app.schemas.admin import (
     AdminTicketUpdate,
     AnalyticsOverviewResponse,
     ExotelStatusCallbackRequest,
+    KnowledgeChunkCreate,
+    KnowledgeChunkResponse,
+    OrderRecordCreate,
+    OrderRecordResponse,
     OutboundCallRequest,
+    PaymentRecordCreate,
+    PaymentRecordResponse,
     TicketEventResponse,
 )
 from app.schemas.call import CallResponse
 from app.schemas.ticket import TicketResponse
+from app.services.rag_service import RAGService
 from app.services.telephony_service import TelephonyService
 
 router = APIRouter(tags=["Admin & Telephony"])
@@ -46,6 +60,7 @@ router = APIRouter(tags=["Admin & Telephony"])
 tickets_repo = TicketRepository()
 calls_repo = CallRepository()
 telephony_service = TelephonyService()
+rag_service = RAGService()
 
 
 def _resolve_ticket(db: Session, identifier: str) -> Ticket:
@@ -391,6 +406,209 @@ def exotel_status_callback(
             detail="Call not found for provider_call_id",
         )
     return call
+
+
+@router.get(
+    "/api/admin/knowledge",
+    response_model=list[KnowledgeChunkResponse],
+)
+def admin_list_knowledge(
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    return rag_service.list_chunks(db)
+
+
+@router.post(
+    "/api/admin/knowledge",
+    response_model=KnowledgeChunkResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_add_knowledge(
+    payload: KnowledgeChunkCreate,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    return rag_service.add_chunk(
+        db,
+        title=payload.title,
+        category=payload.category,
+        content=payload.content,
+        keywords=payload.keywords,
+    )
+
+
+@router.get(
+    "/api/admin/payments",
+    response_model=list[PaymentRecordResponse],
+)
+def admin_list_payments(
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    return list(
+        db.scalars(
+            select(PaymentRecord).order_by(PaymentRecord.created_at.desc())
+        ).all()
+    )
+
+
+@router.post(
+    "/api/admin/payments",
+    response_model=PaymentRecordResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_create_payment(
+    payload: PaymentRecordCreate,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    txn_id = payload.transaction_id.strip().upper()
+    existing = db.scalar(
+        select(PaymentRecord).where(PaymentRecord.transaction_id == txn_id)
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Payment with this transaction_id already exists",
+        )
+    rec = PaymentRecord(
+        transaction_id=txn_id,
+        user_id=payload.user_id,
+        customer_email=payload.customer_email.strip().lower() if payload.customer_email else None,
+        customer_phone=payload.customer_phone.strip() if payload.customer_phone else None,
+        amount=Decimal(str(payload.amount)),
+        currency=payload.currency.strip().upper(),
+        status=payload.status,
+        payment_method=payload.payment_method.strip().lower(),
+        order_id=payload.order_id.strip().upper() if payload.order_id else None,
+        refund_eta=payload.refund_eta,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
+@router.get(
+    "/api/admin/orders",
+    response_model=list[OrderRecordResponse],
+)
+def admin_list_orders(
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    return list(
+        db.scalars(
+            select(OrderRecord).order_by(OrderRecord.created_at.desc())
+        ).all()
+    )
+
+
+@router.post(
+    "/api/admin/orders",
+    response_model=OrderRecordResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_create_order(
+    payload: OrderRecordCreate,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    ord_id = payload.order_id.strip().upper()
+    existing = db.scalar(
+        select(OrderRecord).where(OrderRecord.order_id == ord_id)
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Order with this order_id already exists",
+        )
+    rec = OrderRecord(
+        order_id=ord_id,
+        transaction_id=payload.transaction_id.strip().upper() if payload.transaction_id else None,
+        user_id=payload.user_id,
+        customer_email=payload.customer_email.strip().lower() if payload.customer_email else None,
+        customer_phone=payload.customer_phone.strip() if payload.customer_phone else None,
+        amount=Decimal(str(payload.amount)),
+        order_state=payload.order_state,
+        items_summary=payload.items_summary,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
+@router.post("/api/telephony/twilio/voice")
+async def twilio_voice_webhook(
+    call_id: UUID = Query(...),
+    db: Session = Depends(get_db),
+):
+    """Twilio TwiML webhook: speaks the AI opening greeting and gathers speech from the customer."""
+    call = db.get(Call, call_id)
+    if call is None:
+        return Response(
+            content='<?xml version="1.0" encoding="UTF-8"?><Response><Say>Call not found.</Say><Hangup/></Response>',
+            media_type="application/xml",
+        )
+    ticket = db.get(Ticket, call.ticket_id)
+    turn = rag_service.converse_turn(
+        db, call=call, ticket=ticket, customer_text="__start__"
+    )
+    reply_xml = xml_escape(turn["reply_text"])
+    gather_url = f"/api/telephony/twilio/gather?call_id={call.id}"
+    twiml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<Response>"
+        f'<Gather input="speech" language="en-IN" speechTimeout="auto" action="{gather_url}" method="POST">'
+        f'<Say language="en-IN">{reply_xml}</Say>'
+        "</Gather>"
+        "</Response>"
+    )
+    return Response(content=twiml, media_type="application/xml")
+
+
+@router.post("/api/telephony/twilio/gather")
+async def twilio_gather_webhook(
+    request: Request,
+    call_id: UUID = Query(...),
+    db: Session = Depends(get_db),
+):
+    """Twilio speech-gather webhook: passes customer speech to the RAG AI engine and speaks the reply."""
+    call = db.get(Call, call_id)
+    if call is None:
+        return Response(
+            content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>',
+            media_type="application/xml",
+        )
+    ticket = db.get(Ticket, call.ticket_id)
+    form = await request.form()
+    speech_result = str(form.get("SpeechResult") or "").strip()
+
+    turn = rag_service.converse_turn(
+        db,
+        call=call,
+        ticket=ticket,
+        customer_text=speech_result or "Please help me with my ticket",
+    )
+    reply_xml = xml_escape(turn["reply_text"])
+    if turn["should_end_call"]:
+        twiml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Response><Say language="en-IN">{reply_xml}</Say><Hangup/></Response>'
+        )
+    else:
+        gather_url = f"/api/telephony/twilio/gather?call_id={call.id}"
+        twiml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            f'<Gather input="speech" language="en-IN" speechTimeout="auto" action="{gather_url}" method="POST">'
+            f'<Say language="en-IN">{reply_xml}</Say>'
+            "</Gather>"
+            "</Response>"
+        )
+    return Response(content=twiml, media_type="application/xml")
 
 
 @router.websocket("/api/telephony/exotel")

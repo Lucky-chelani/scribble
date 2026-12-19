@@ -467,7 +467,15 @@ export const api = {
   endCall: (callId) =>
     request(`/api/calls/${callId}/end`, { method: "POST" }),
 
-  // Voice session & call artifacts
+  // Voice session, RAG conversational AI & call artifacts
+  converseWithAi: (callId, customerText = "__start__", { linkKey = getTicketKeyFromHash(), language = "en" } = {}) =>
+    request(`/api/calls/${callId}/converse`, {
+      method: "POST",
+      body: { customer_text: customerText, language, link_key: linkKey },
+      ticketKey: linkKey,
+    }),
+  searchRagKnowledge: (q, category = "") =>
+    request(`/api/public/rag/search?q=${encodeURIComponent(q)}${category ? `&category=${encodeURIComponent(category)}` : ""}`),
   createVoiceSession: (callId, { linkKey = getTicketKeyFromHash(), consent = true } = {}) =>
     request(`/api/calls/${callId}/session`, {
       method: "POST",
@@ -503,5 +511,126 @@ export const api = {
     const qs = params.toString();
     return request(`/api/admin/analytics/overview${qs ? `?${qs}` : ""}`);
   },
+  adminListKnowledge: () => request("/api/admin/knowledge"),
+  adminAddKnowledge: (payload) =>
+    request("/api/admin/knowledge", { method: "POST", body: payload }),
 };
+```
+
+---
+
+## 4. 100% Free Real-Time Voice Call Helper (`frontend/src/freeVoiceCall.js`)
+
+This helper uses the browser's built-in **Web Speech API** (`SpeechRecognition` + `speechSynthesis`, 100% free with `en-IN` and `hi-IN` support) connected to `POST /api/calls/{call_id}/converse` (which runs RAG retrieval + ticket context + live tool calling + transcript saving + post-call analysis at ₹0 cost):
+
+```javascript
+import { api, getTicketKeyFromHash } from "./apiClient";
+
+export function startFreeAiVoiceCall({
+  callId,
+  linkKey = getTicketKeyFromHash(),
+  language = "en-IN",
+  onTurn,       // ({ speaker, text, turnData }) => void
+  onStateChange,// ("speaking" | "listening" | "thinking" | "ended" | "error") => void
+  onCallEnded,  // (finalTurnData) => void
+}) {
+  const SpeechRecognition =
+    window.SpeechRecognition || window.webkitSpeechRecognition;
+  let stopped = false;
+  let recognition = null;
+
+  function speakText(text) {
+    return new Promise((resolve) => {
+      if (stopped || !window.speechSynthesis) {
+        resolve();
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = language;
+      utter.rate = 1.0;
+      onStateChange?.("speaking");
+      utter.onend = () => resolve();
+      utter.onerror = () => resolve();
+      window.speechSynthesis.speak(utter);
+    });
+  }
+
+  function listenOnce() {
+    return new Promise((resolve, reject) => {
+      if (!SpeechRecognition) {
+        reject(new Error("SpeechRecognition is not supported in this browser (use Chrome or Edge)."));
+        return;
+      }
+      recognition = new SpeechRecognition();
+      recognition.lang = language;
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+      onStateChange?.("listening");
+
+      recognition.onresult = (event) => {
+        const transcript = event.results?.[0]?.[0]?.transcript || "";
+        resolve(transcript);
+      };
+      recognition.onerror = (event) => {
+        resolve(""); // treat silence/no-speech as empty retry
+      };
+      recognition.start();
+    });
+  }
+
+  async function runLoop() {
+    try {
+      onStateChange?.("thinking");
+      // 1. Opening AI greeting with ticket context & RAG
+      let turn = await api.converseWithAi(callId, "__start__", { linkKey, language });
+      onTurn?.({ speaker: "agent", text: turn.reply_text, turnData: turn });
+      await speakText(turn.reply_text);
+
+      // 2. Multi-turn voice loop until resolved/escalated or user hangs up
+      while (!stopped && !turn.should_end_call) {
+        const userSpeech = await listenOnce();
+        if (stopped) break;
+        if (!userSpeech.trim()) continue;
+
+        onTurn?.({ speaker: "customer", text: userSpeech, turnData: null });
+        onStateChange?.("thinking");
+
+        turn = await api.converseWithAi(callId, userSpeech, { linkKey, language });
+        onTurn?.({ speaker: "agent", text: turn.reply_text, turnData: turn });
+        await speakText(turn.reply_text);
+      }
+
+      onStateChange?.("ended");
+      onCallEnded?.(turn);
+    } catch (err) {
+      onStateChange?.("error");
+      console.error("Voice call error:", err);
+    }
+  }
+
+  runLoop();
+
+  return {
+    sendTextTurn: async (typedText) => {
+      onTurn?.({ speaker: "customer", text: typedText, turnData: null });
+      onStateChange?.("thinking");
+      const turn = await api.converseWithAi(callId, typedText, { linkKey, language });
+      onTurn?.({ speaker: "agent", text: turn.reply_text, turnData: turn });
+      await speakText(turn.reply_text);
+      if (turn.should_end_call) {
+        stopped = true;
+        onStateChange?.("ended");
+        onCallEnded?.(turn);
+      }
+      return turn;
+    },
+    hangup: () => {
+      stopped = true;
+      window.speechSynthesis?.cancel();
+      recognition?.stop();
+      onStateChange?.("ended");
+    },
+  };
+}
 ```

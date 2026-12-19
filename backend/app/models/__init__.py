@@ -8,6 +8,9 @@ from app.models.call_analysis import CallAnalysis
 from app.models.tool_call import ToolCall
 from app.models.ticket_event import TicketEvent
 from app.models.lead import Lead
+from app.models.knowledge import KnowledgeChunk
+from app.models.payment import PaymentRecord
+from app.models.order import OrderRecord
 
 __all__ = [
     "User",
@@ -26,4 +29,7 @@ __all__ = [
     "ToolCall",
     "TicketEvent",
     "Lead",
+    "KnowledgeChunk",
+    "PaymentRecord",
+    "OrderRecord",
 ]
