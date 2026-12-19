@@ -1,0 +1,420 @@
+import json
+import uuid
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.dependencies import require_admin, require_staff
+from app.core.security import mask_phone
+from app.database.session import get_db
+from app.models.call import Call, CallTransport
+from app.models.call_analysis import CallAnalysis
+from app.models.recording import Recording
+from app.models.ticket import Ticket, TicketStatus
+from app.models.ticket_event import TicketEvent
+from app.models.tool_call import ToolCall
+from app.models.user import User
+from app.repositories.call_repository import CallRepository
+from app.repositories.ticket_repository import TicketRepository
+from app.schemas.admin import (
+    AdminTicketDetailResponse,
+    AdminTicketListResponse,
+    AdminTicketUpdate,
+    AnalyticsOverviewResponse,
+    OutboundCallRequest,
+    TicketEventResponse,
+)
+from app.schemas.call import CallResponse
+from app.schemas.ticket import TicketResponse
+
+router = APIRouter(tags=["Admin & Telephony"])
+
+tickets_repo = TicketRepository()
+calls_repo = CallRepository()
+
+
+def _resolve_ticket(db: Session, identifier: str) -> Ticket:
+    try:
+        as_uuid = UUID(identifier)
+        ticket = tickets_repo.get_by_id(db, as_uuid)
+    except ValueError:
+        ticket = tickets_repo.get_by_ticket_number(db, identifier)
+
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+    return ticket
+
+
+@router.get(
+    "/api/admin/tickets",
+    response_model=AdminTicketListResponse,
+)
+def admin_list_tickets(
+    q: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    category: str | None = Query(default=None),
+    assigned_to: UUID | None = Query(default=None),
+    sort_by: Literal["created_at", "updated_at", "status"] = Query(default="created_at"),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    filters = []
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        filters.append(
+            or_(
+                Ticket.ticket_number.ilike(term),
+                Ticket.original_query.ilike(term),
+                Ticket.guest_email.ilike(term),
+                Ticket.guest_name.ilike(term),
+            )
+        )
+    if status_filter:
+        filters.append(Ticket.status == status_filter.strip().lower())
+    if category:
+        filters.append(Ticket.category == category.strip().lower())
+    if assigned_to:
+        filters.append(Ticket.assigned_to == assigned_to)
+
+    count_stmt = select(func.count()).select_from(Ticket)
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+    total = db.scalar(count_stmt) or 0
+
+    sort_col = getattr(Ticket, sort_by)
+    order_expr = sort_col.asc() if sort_order == "asc" else sort_col.desc()
+
+    stmt = select(Ticket)
+    if filters:
+        stmt = stmt.where(*filters)
+    stmt = stmt.order_by(order_expr, Ticket.id.desc()).limit(limit).offset(offset)
+    items = list(db.scalars(stmt).all())
+
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get(
+    "/api/admin/tickets/{ticket_id}",
+    response_model=AdminTicketDetailResponse,
+)
+def admin_get_ticket_detail(
+    ticket_id: str,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    ticket = _resolve_ticket(db, ticket_id)
+    customer_email = None
+    if ticket.user_id:
+        customer = db.get(User, ticket.user_id)
+        if customer:
+            customer_email = customer.email
+
+    calls = calls_repo.list_for_ticket(db, ticket_id=ticket.id)
+    events = list(
+        db.scalars(
+            select(TicketEvent)
+            .where(TicketEvent.ticket_id == ticket.id)
+            .order_by(TicketEvent.created_at.asc(), TicketEvent.id.asc())
+        ).all()
+    )
+
+    return AdminTicketDetailResponse(
+        ticket=TicketResponse.model_validate(ticket),
+        guest_name=ticket.guest_name,
+        guest_email=ticket.guest_email,
+        guest_phone=ticket.guest_phone,
+        customer_email=customer_email,
+        calls=calls,
+        events=[TicketEventResponse.model_validate(e) for e in events],
+    )
+
+
+@router.patch(
+    "/api/admin/tickets/{ticket_id}",
+    response_model=TicketResponse,
+)
+def admin_update_ticket(
+    ticket_id: str,
+    payload: AdminTicketUpdate,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    ticket = _resolve_ticket(db, ticket_id)
+    old_status = ticket.status
+
+    if (
+        payload.status is None
+        and payload.assigned_to is None
+        and payload.category is None
+        and payload.note is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one field must be provided to update the ticket",
+        )
+
+    if payload.assigned_to is not None:
+        assignee = db.get(User, payload.assigned_to)
+        if assignee is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Assigned user not found",
+            )
+        ticket.assigned_to = payload.assigned_to
+
+    if payload.category is not None:
+        ticket.category = payload.category.strip().lower() or None
+
+    new_status = payload.status if payload.status is not None else ticket.status
+    ticket.status = new_status
+
+    event_type = "status_changed" if payload.status and payload.status != old_status else (
+        "assigned" if payload.assigned_to is not None else "updated"
+    )
+    db.add(
+        TicketEvent(
+            ticket_id=ticket.id,
+            actor_id=current_user.id,
+            actor_type=current_user.role,
+            event_type=event_type,
+            from_status=old_status,
+            to_status=new_status,
+            note=payload.note.strip() if payload.note else None,
+        )
+    )
+    db.commit()
+    db.refresh(ticket)
+    return ticket
+
+
+@router.get(
+    "/api/admin/analytics/overview",
+    response_model=AnalyticsOverviewResponse,
+)
+def admin_analytics_overview(
+    from_date: datetime | None = Query(default=None),
+    to_date: datetime | None = Query(default=None),
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    ticket_filters = []
+    call_filters = []
+    if from_date is not None:
+        ticket_filters.append(Ticket.created_at >= from_date)
+        call_filters.append(Call.created_at >= from_date)
+    if to_date is not None:
+        ticket_filters.append(Ticket.created_at <= to_date)
+        call_filters.append(Call.created_at <= to_date)
+
+    # Tickets aggregation
+    t_stmt = select(Ticket)
+    if ticket_filters:
+        t_stmt = t_stmt.where(*ticket_filters)
+    tickets = list(db.scalars(t_stmt).all())
+    total_tickets = len(tickets)
+
+    tickets_by_status: dict[str, int] = {
+        TicketStatus.OPEN: 0,
+        TicketStatus.IN_PROGRESS: 0,
+        TicketStatus.RESOLVED: 0,
+        TicketStatus.ESCALATED: 0,
+        TicketStatus.CLOSED: 0,
+    }
+    tickets_by_category: dict[str, int] = {}
+    for t in tickets:
+        tickets_by_status[t.status] = tickets_by_status.get(t.status, 0) + 1
+        cat = t.category or "uncategorized"
+        tickets_by_category[cat] = tickets_by_category.get(cat, 0) + 1
+
+    # Calls aggregation
+    c_stmt = select(Call)
+    if call_filters:
+        c_stmt = c_stmt.where(*call_filters)
+    calls = list(db.scalars(c_stmt).all())
+    total_calls = len(calls)
+
+    calls_by_status: dict[str, int] = {}
+    durations: list[float] = []
+    for c in calls:
+        calls_by_status[c.status] = calls_by_status.get(c.status, 0) + 1
+        if c.started_at and c.ended_at:
+            diff = (c.ended_at - c.started_at).total_seconds()
+            if diff >= 0:
+                durations.append(diff)
+
+    if not durations:
+        rec_durations = list(
+            db.scalars(
+                select(Recording.duration_seconds).where(
+                    Recording.duration_seconds.is_not(None)
+                )
+            ).all()
+        )
+        durations = [float(d) for d in rec_durations if d is not None]
+
+    avg_duration = round(sum(durations) / len(durations), 2) if durations else 0.0
+
+    resolved_count = tickets_by_status.get(TicketStatus.RESOLVED, 0) + tickets_by_status.get(
+        TicketStatus.CLOSED, 0
+    )
+    escalated_count = tickets_by_status.get(TicketStatus.ESCALATED, 0)
+    resolution_rate = (
+        round((resolved_count / total_tickets) * 100.0, 2) if total_tickets else 0.0
+    )
+    escalation_rate = (
+        round((escalated_count / total_tickets) * 100.0, 2) if total_tickets else 0.0
+    )
+
+    # Call analysis sentiment & intent breakdown
+    analyses = list(db.scalars(select(CallAnalysis)).all())
+    sentiment_breakdown: dict[str, int] = {}
+    top_intents: dict[str, int] = {}
+    for a in analyses:
+        if a.sentiment:
+            sentiment_breakdown[a.sentiment] = (
+                sentiment_breakdown.get(a.sentiment, 0) + 1
+            )
+        if a.intent:
+            top_intents[a.intent] = top_intents.get(a.intent, 0) + 1
+
+    total_tool_calls = db.scalar(select(func.count()).select_from(ToolCall)) or 0
+
+    return AnalyticsOverviewResponse(
+        total_tickets=total_tickets,
+        tickets_by_status=tickets_by_status,
+        tickets_by_category=tickets_by_category,
+        total_calls=total_calls,
+        calls_by_status=calls_by_status,
+        average_call_duration_seconds=avg_duration,
+        resolution_rate=resolution_rate,
+        escalation_rate=escalation_rate,
+        sentiment_breakdown=sentiment_breakdown,
+        top_intents=top_intents,
+        total_tool_calls=total_tool_calls,
+    )
+
+
+@router.post(
+    "/api/admin/calls/outbound",
+    response_model=CallResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_create_outbound_call(
+    payload: OutboundCallRequest,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    # TRAI number series rules (Pages 16-17): Leave promotional calls out; only service calls about open tickets
+    if payload.call_purpose == "promotional" or payload.caller_id_series == "140":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Promotional outbound calls (140 series) are not permitted; only 1600/1601 service calls are allowed",
+        )
+
+    ticket = tickets_repo.get_by_id(db, payload.ticket_id)
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+    if ticket.status in {TicketStatus.RESOLVED, TicketStatus.CLOSED}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Outbound service calls can only be placed for open or in-progress tickets",
+        )
+
+    call = Call(
+        ticket_id=ticket.id,
+        transport=CallTransport.PHONE,
+        provider_call_id=f"exotel-out-{uuid.uuid4().hex[:12]}",
+        masked_number=mask_phone(payload.customer_phone),
+    )
+    db.add(call)
+    db.add(
+        TicketEvent(
+            ticket_id=ticket.id,
+            actor_id=current_user.id,
+            actor_type=current_user.role,
+            event_type="outbound_call_queued",
+            from_status=ticket.status,
+            to_status=ticket.status,
+            note=f"Outbound phone call queued on {payload.caller_id_series} series to {mask_phone(payload.customer_phone)}",
+        )
+    )
+    db.commit()
+    db.refresh(call)
+    return call
+
+
+@router.websocket("/api/telephony/exotel")
+async def exotel_telephony_websocket(websocket: WebSocket):
+    """Version 2 Exotel AgentStream two-way audio WebSocket endpoint."""
+    await websocket.accept()
+    await websocket.send_json(
+        {
+            "event": "ready",
+            "protocol": "exotel-agentstream-v1",
+            "supported_sample_rates": [8000, 16000, 24000],
+        }
+    )
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                await websocket.send_json({"event": "error", "detail": "Invalid JSON frame"})
+                continue
+
+            event_type = msg.get("event")
+            if event_type == "start":
+                await websocket.send_json(
+                    {
+                        "event": "started",
+                        "stream_sid": msg.get("stream_sid") or msg.get("streamSid"),
+                        "notice": "Namaste, I am SunoSewa's AI assistant. This call is recorded for quality and support.",
+                    }
+                )
+            elif event_type == "media":
+                await websocket.send_json(
+                    {
+                        "event": "ack",
+                        "sequence_number": msg.get("sequence_number"),
+                    }
+                )
+            elif event_type == "dtmf":
+                digit = msg.get("dtmf", {}).get("digit")
+                await websocket.send_json(
+                    {
+                        "event": "dtmf_received",
+                        "digit": digit,
+                    }
+                )
+            elif event_type == "stop":
+                await websocket.send_json({"event": "stopped"})
+                break
+    except WebSocketDisconnect:
+        pass

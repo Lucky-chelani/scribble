@@ -7,6 +7,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.database.session import Base
 
 
+class UserRole:
+    CUSTOMER = "customer"
+    AGENT = "agent"
+    ADMIN = "admin"
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -34,6 +40,13 @@ class User(Base):
     phone: Mapped[str | None] = mapped_column(
         String(30),
         nullable=True,
+    )
+
+    role: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default=UserRole.CUSTOMER,
+        server_default=UserRole.CUSTOMER,
     )
 
     created_at: Mapped[datetime] = mapped_column(

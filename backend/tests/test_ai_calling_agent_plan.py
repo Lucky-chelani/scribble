@@ -1,0 +1,477 @@
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select, update
+
+from app.models.ticket import Ticket
+from app.models.ticket_event import TicketEvent
+from app.models.user import User, UserRole
+
+SIGNUP = "/api/auth/signup"
+LOGIN = "/api/auth/login"
+PASSWORD = "StrongPassword123!"
+QUERY = "My payment of INR 1499 was deducted from my account but the order was not created."
+
+
+def bearer(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def make_user(client, db_session, email: str, role: str = UserRole.CUSTOMER) -> tuple[str, dict]:
+    r = client.post(SIGNUP, json={"email": email, "password": PASSWORD})
+    assert r.status_code == 201, r.text
+    user_id = r.json()["user_id"]
+    if role != UserRole.CUSTOMER:
+        db_session.execute(
+            update(User).where(User.id == UUID(user_id)).values(role=role)
+        )
+        db_session.commit()
+    login = client.post(LOGIN, json={"email": email, "password": PASSWORD})
+    assert login.status_code == 200, login.text
+    return user_id, bearer(login.json()["access_token"])
+
+
+# =====================================================================
+# 1. PUBLIC WEBSITE ROUTES (Guest Tickets, Private Links, Leads)
+# =====================================================================
+
+
+def test_public_guest_ticket_create_and_read_via_private_link(client, db_session):
+    r = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": QUERY,
+            "category": "  Payment  ",
+            "guest_name": "Riya Sharma",
+            "guest_email": "Riya@Example.com",
+            "guest_phone": "+919876543210",
+            "consent": True,
+            "consent_version": "v1.0",
+        },
+    )
+    assert r.status_code == 201, r.text
+    data = r.json()
+    assert data["ticket_number"].startswith("TKT-")
+    assert data["status"] == "open"
+    assert data["category"] == "payment"
+    assert data["link_key"]
+    assert f"/tickets/{data['ticket_number']}#key={data['link_key']}" == data["private_url"]
+
+    # Database stores only the hash of link_key, never raw link_key
+    row = db_session.scalar(select(Ticket).where(Ticket.id == UUID(data["id"])))
+    assert row is not None
+    assert row.user_id is None
+    assert row.link_key_hash != data["link_key"]
+    assert row.consent_at is not None
+
+    # Reading without link_key returns 404
+    r_no_key = client.get(f"/api/public/tickets/{data['ticket_number']}")
+    assert r_no_key.status_code == 404
+
+    # Reading with wrong link_key returns 404
+    r_bad_key = client.get(
+        f"/api/public/tickets/{data['ticket_number']}",
+        headers={"X-Ticket-Key": "wrong-key"},
+    )
+    assert r_bad_key.status_code == 404
+
+    # Reading with valid link_key via X-Ticket-Key header succeeds
+    r_ok = client.get(
+        f"/api/public/tickets/{data['ticket_number']}",
+        headers={"X-Ticket-Key": data["link_key"]},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    detail = r_ok.json()
+    assert detail["ticket_number"] == data["ticket_number"]
+    assert detail["original_query"] == QUERY
+
+
+def test_public_guest_ticket_requires_consent(client):
+    r = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": QUERY,
+            "consent": False,
+        },
+    )
+    assert r.status_code == 422
+
+
+def test_public_guest_ticket_expired_link_returns_410(client, db_session):
+    r = client.post("/api/public/tickets", json={"original_query": QUERY})
+    assert r.status_code == 201
+    data = r.json()
+
+    db_session.execute(
+        update(Ticket)
+        .where(Ticket.id == UUID(data["id"]))
+        .values(link_expires_at=datetime.now(timezone.utc) - timedelta(days=1))
+    )
+    db_session.commit()
+
+    r_exp = client.get(
+        f"/api/public/tickets/{data['ticket_number']}",
+        headers={"X-Ticket-Key": data["link_key"]},
+    )
+    assert r_exp.status_code == 410
+
+
+def test_public_leads_create_and_validation(client):
+    r = client.post(
+        "/api/public/leads",
+        json={
+            "name": "Aarav Mehta",
+            "email": "aarav@company.in",
+            "company": "Mehta Retail",
+            "message": "We want to try SunoSewaAI for our payment support queue.",
+            "service_interest": "Browser voice support",
+            "consent": True,
+        },
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["name"] == "Aarav Mehta"
+    assert body["email"] == "aarav@company.in"
+    assert body["service_interest"] == "browser voice support"
+
+    # Missing both email and phone -> 422
+    r_missing = client.post(
+        "/api/public/leads",
+        json={
+            "name": "Aarav Mehta",
+            "message": "Interested in demo",
+            "consent": True,
+        },
+    )
+    assert r_missing.status_code == 422
+
+
+# =====================================================================
+# 2. VOICE SESSION, 6 AGENT TOOLS, REDACTION & AFTER-CALL ANALYSIS
+# =====================================================================
+
+
+def test_voice_session_and_six_agent_tools_flow(client, db_session):
+    # Guest creates a ticket, starts a browser call, and joins a voice session
+    t_resp = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": QUERY,
+            "category": "payment",
+            "guest_name": "Vikram Singh",
+            "guest_email": "vikram.singh@example.com",
+            "guest_phone": "+919811122233",
+        },
+    ).json()
+    ticket_number = t_resp["ticket_number"]
+    link_key = t_resp["link_key"]
+
+    c_resp = client.post(
+        f"/api/public/tickets/{ticket_number}/calls",
+        headers={"X-Ticket-Key": link_key},
+    )
+    assert c_resp.status_code == 201, c_resp.text
+    call_id = c_resp.json()["id"]
+
+    # Issue short-lived voice session token
+    s_resp = client.post(
+        f"/api/calls/{call_id}/session",
+        json={"link_key": link_key, "consent": True, "model_version": "claude-sonnet-5.5"},
+    )
+    assert s_resp.status_code == 200, s_resp.text
+    session_data = s_resp.json()
+    assert session_data["session_token"]
+    assert session_data["ticket_number"] == ticket_number
+    assert "get_customer" in session_data["allowed_tools"]
+    assert "SunoSewa's AI support assistant" in session_data["starter_instructions"]
+
+    worker_headers = bearer(session_data["session_token"])
+
+    # Rule check: create_resolution BEFORE check_payment/get_order_status must be rejected (409)
+    early_res = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={
+            "tool_name": "create_resolution",
+            "inputs": {"solution_summary": "Guessing it worked", "customer_confirmed": True},
+        },
+    )
+    assert early_res.status_code == 409
+
+    # Tool 1: get_customer (masks contact details, refuses other tickets)
+    t1 = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={"tool_name": "get_customer", "inputs": {"ticket_id": ticket_number}},
+    )
+    assert t1.status_code == 200, t1.text
+    t1_res = t1.json()["result"]
+    assert t1_res["name"] == "Vikram Singh"
+    assert "***" in t1_res["masked_email"]
+    assert "******2233" == t1_res["masked_phone"]
+
+    # Refuses get_customer for another ticket ID
+    t1_bad = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={"tool_name": "get_customer", "inputs": {"ticket_id": str(uuid4())}},
+    )
+    assert t1_bad.status_code == 409
+
+    # Tool 2: check_payment
+    t2 = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={"tool_name": "check_payment", "inputs": {"transaction_id": "TXN-9001"}},
+    )
+    assert t2.status_code == 200, t2.text
+    assert t2.json()["result"]["status"] == "paid"
+    assert t2.json()["result"]["amount"] == 1499.0
+
+    # Tool 3: get_order_status
+    t3 = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={"tool_name": "get_order_status", "inputs": {"transaction_id": "TXN-9001"}},
+    )
+    assert t3.status_code == 200, t3.text
+    assert t3.json()["result"]["order_state"] == "confirmed"
+
+    # Tool 4: update_ticket (cannot close a ticket)
+    t4_close = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={"tool_name": "update_ticket", "inputs": {"status": "closed"}},
+    )
+    assert t4_close.status_code == 409
+
+    t4_ok = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={
+            "tool_name": "update_ticket",
+            "inputs": {"category": "payment_reconciliation", "note": "Verified TXN-9001"},
+        },
+    )
+    assert t4_ok.status_code == 200, t4_ok.text
+    assert t4_ok.json()["result"]["category"] == "payment_reconciliation"
+
+    # Tool 5: create_resolution (now succeeds because check_payment succeeded & customer confirmed)
+    t5 = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={
+            "tool_name": "create_resolution",
+            "inputs": {
+                "solution_summary": "Synced payment TXN-9001 and confirmed order ORD-9001.",
+                "customer_confirmed": True,
+            },
+        },
+    )
+    assert t5.status_code == 200, t5.text
+    assert t5.json()["ticket_status"] == "resolved"
+
+    # Tool 6: escalate_ticket is always allowed even if customer asks at the end
+    t6 = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=worker_headers,
+        json={
+            "tool_name": "escalate_ticket",
+            "inputs": {"reason": "Customer asked to also speak with a billing supervisor"},
+        },
+    )
+    assert t6.status_code == 200, t6.text
+    assert t6.json()["ticket_status"] == "escalated"
+
+    # List tool calls
+    tools_list = client.get(f"/api/calls/{call_id}/tools", headers=worker_headers)
+    assert tools_list.status_code == 200
+    assert len(tools_list.json()["items"]) >= 6
+
+
+def test_transcript_redacts_card_numbers_pins_and_otps(client, db_session):
+    _, user_headers = make_user(client, db_session, "redact_user@example.com")
+    ticket = client.post(
+        "/api/tickets",
+        json={"original_query": QUERY},
+        headers=user_headers,
+    ).json()
+    call = client.post(
+        f"/api/tickets/{ticket['id']}/calls",
+        headers=user_headers,
+    ).json()
+
+    r = client.put(
+        f"/api/calls/{call['id']}/transcript",
+        headers=user_headers,
+        json={
+            "language": "en",
+            "segments": [
+                {
+                    "sequence_no": 0,
+                    "speaker": "customer",
+                    "text": "My card 4111 2222 3333 4444 and OTP is 482910 and PIN: 1234",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 201, r.text
+    saved = r.json()
+    assert "4111 2222 3333 4444" not in saved["full_text"]
+    assert "482910" not in saved["full_text"]
+    assert "1234" not in saved["full_text"]
+    assert "[REDACTED_CARD]" in saved["full_text"]
+    assert "[REDACTED]" in saved["full_text"]
+
+
+def test_after_call_analysis_save_and_read(client, db_session):
+    _, user_headers = make_user(client, db_session, "analysis_user@example.com")
+    _, staff_headers = make_user(
+        client, db_session, "staff_reviewer@example.com", role=UserRole.AGENT
+    )
+
+    ticket = client.post(
+        "/api/tickets",
+        json={"original_query": QUERY},
+        headers=user_headers,
+    ).json()
+    call = client.post(
+        f"/api/tickets/{ticket['id']}/calls",
+        headers=user_headers,
+    ).json()
+
+    save_r = client.put(
+        f"/api/calls/{call['id']}/analysis",
+        headers=staff_headers,
+        json={
+            "summary": "Verified payment TXN-1001 and confirmed order creation.",
+            "intent": "payment_deducted_no_order",
+            "sentiment": "positive",
+            "resolution": "resolved",
+            "solution": "Order ORD-1001 synced.",
+            "confidence": 0.95,
+        },
+    )
+    assert save_r.status_code == 201, save_r.text
+    assert save_r.json()["resolution"] == "resolved"
+
+    get_r = client.get(f"/api/calls/{call['id']}/analysis", headers=staff_headers)
+    assert get_r.status_code == 200
+    assert get_r.json()["intent"] == "payment_deducted_no_order"
+
+    # Ticket status updated to resolved
+    t_check = client.get(f"/api/tickets/{ticket['id']}", headers=user_headers)
+    assert t_check.json()["status"] == "resolved"
+
+
+# =====================================================================
+# 3. ADMIN & TELEPHONY ROUTES (RBAC, Search, Audit History, Analytics, Exotel WS)
+# =====================================================================
+
+
+def test_admin_routes_enforce_staff_role_and_manage_tickets(client, db_session):
+    _, customer_headers = make_user(client, db_session, "cust_rbac@example.com")
+    staff_id, staff_headers = make_user(
+        client, db_session, "agent_rbac@example.com", role=UserRole.AGENT
+    )
+    _, admin_headers = make_user(
+        client, db_session, "admin_rbac@example.com", role=UserRole.ADMIN
+    )
+
+    t_resp = client.post(
+        "/api/tickets",
+        json={"original_query": QUERY, "category": "payment"},
+        headers=customer_headers,
+    ).json()
+    ticket_id = t_resp["id"]
+    ticket_number = t_resp["ticket_number"]
+
+    # Customer cannot access /api/admin/tickets (403 Forbidden)
+    assert client.get("/api/admin/tickets", headers=customer_headers).status_code == 403
+
+    # Staff can search and filter tickets
+    list_r = client.get(
+        f"/api/admin/tickets?q={ticket_number}&status=open",
+        headers=staff_headers,
+    )
+    assert list_r.status_code == 200, list_r.text
+    assert list_r.json()["total"] == 1
+    assert list_r.json()["items"][0]["ticket_number"] == ticket_number
+
+    # Staff can PATCH status and assignee
+    patch_r = client.patch(
+        f"/api/admin/tickets/{ticket_id}",
+        headers=staff_headers,
+        json={
+            "status": "in_progress",
+            "assigned_to": staff_id,
+            "note": "Investigating with payment gateway team",
+        },
+    )
+    assert patch_r.status_code == 200, patch_r.text
+    assert patch_r.json()["status"] == "in_progress"
+    assert patch_r.json()["assigned_to"] == staff_id
+
+    # Admin ticket detail includes audit events
+    detail_r = client.get(
+        f"/api/admin/tickets/{ticket_number}",
+        headers=staff_headers,
+    )
+    assert detail_r.status_code == 200, detail_r.text
+    events = detail_r.json()["events"]
+    assert len(events) >= 2
+    assert events[-1]["to_status"] == "in_progress"
+
+    # Analytics overview returns real database counts
+    analytics_r = client.get(
+        "/api/admin/analytics/overview",
+        headers=staff_headers,
+    )
+    assert analytics_r.status_code == 200, analytics_r.text
+    metrics = analytics_r.json()
+    assert metrics["total_tickets"] >= 1
+    assert metrics["tickets_by_status"]["in_progress"] >= 1
+
+    # Outbound call: promotional (140 series) rejected, 1600 service call allowed for Admin
+    promo_r = client.post(
+        "/api/admin/calls/outbound",
+        headers=admin_headers,
+        json={
+            "ticket_id": ticket_id,
+            "customer_phone": "+919876543210",
+            "caller_id_series": "140",
+            "call_purpose": "promotional",
+        },
+    )
+    assert promo_r.status_code == 422
+
+    outbound_r = client.post(
+        "/api/admin/calls/outbound",
+        headers=admin_headers,
+        json={
+            "ticket_id": ticket_id,
+            "customer_phone": "+919876543210",
+            "caller_id_series": "1600",
+            "call_purpose": "service",
+        },
+    )
+    assert outbound_r.status_code == 201, outbound_r.text
+    assert outbound_r.json()["transport"] == "phone"
+    assert outbound_r.json()["masked_number"] == "******3210"
+
+
+def test_exotel_telephony_websocket(client):
+    with client.websocket_connect("/api/telephony/exotel") as ws:
+        ready = ws.receive_json()
+        assert ready["event"] == "ready"
+        ws.send_json({"event": "start", "stream_sid": "exotel-stream-1"})
+        started = ws.receive_json()
+        assert started["event"] == "started"
+        assert "AI assistant" in started["notice"]
+        ws.send_json({"event": "dtmf", "dtmf": {"digit": "1"}})
+        dtmf = ws.receive_json()
+        assert dtmf == {"event": "dtmf_received", "digit": "1"}
+        ws.send_json({"event": "stop"})
+        stopped = ws.receive_json()
+        assert stopped["event"] == "stopped"

@@ -1,0 +1,246 @@
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.dependencies import get_optional_user
+from app.core.security import generate_ticket_link_key, hash_ticket_link_key
+from app.database.session import get_db
+from app.models.call import Call, CallTransport
+from app.models.call_analysis import CallAnalysis
+from app.models.lead import Lead
+from app.models.ticket import Ticket
+from app.models.user import User, UserRole
+from app.repositories.call_repository import CallRepository
+from app.repositories.ticket_repository import TicketRepository
+from app.schemas.call import CallCreate, CallResponse
+from app.schemas.public import (
+    LeadCreate,
+    LeadResponse,
+    PublicTicketCreate,
+    PublicTicketCreatedResponse,
+    PublicTicketDetailResponse,
+)
+
+router = APIRouter(prefix="/api/public", tags=["Public"])
+
+tickets_repo = TicketRepository()
+calls_repo = CallRepository()
+
+# Lightweight in-memory sliding-window rate limiter per IP (resets cleanly in tests)
+_RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_MAX_REQUESTS = 20
+
+
+def reset_rate_limits() -> None:
+    _RATE_BUCKETS.clear()
+
+
+def _check_rate_limit(request: Request, bucket_prefix: str) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    key = f"{bucket_prefix}:{client_ip}"
+    now = time.monotonic()
+    window_start = now - RATE_LIMIT_WINDOW_SECONDS
+    recent = [t for t in _RATE_BUCKETS[key] if t > window_start]
+    if len(recent) >= RATE_LIMIT_MAX_REQUESTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please wait a minute and try again.",
+        )
+    recent.append(now)
+    _RATE_BUCKETS[key] = recent
+
+
+def verify_ticket_link_or_user(
+    ticket: Ticket,
+    link_key: str | None,
+    current_user: User | None,
+) -> None:
+    """Checks that either a valid non-expired ticket link key or owner/staff user is present."""
+    if current_user is not None:
+        if current_user.role in {UserRole.AGENT, UserRole.ADMIN}:
+            return
+        if ticket.user_id is not None and ticket.user_id == current_user.id:
+            return
+
+    if not link_key or not ticket.link_key_hash:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+
+    if hash_ticket_link_key(link_key) != ticket.link_key_hash:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+
+    now = datetime.now(timezone.utc)
+    if ticket.link_expires_at is not None:
+        expires = ticket.link_expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires <= now:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Ticket link has expired",
+            )
+
+
+@router.post(
+    "/tickets",
+    response_model=PublicTicketCreatedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_public_ticket(
+    payload: PublicTicketCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(request, "public_ticket")
+
+    raw_key = generate_ticket_link_key()
+    key_hash = hash_ticket_link_key(raw_key)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(days=settings.ticket_link_expire_days)
+
+    clean_category = payload.category.strip().lower() if payload.category else None
+    clean_email = payload.guest_email.strip().lower() if payload.guest_email else None
+
+    ticket = tickets_repo.create_guest(
+        db,
+        original_query=payload.original_query.strip(),
+        category=clean_category or None,
+        guest_name=payload.guest_name,
+        guest_email=clean_email,
+        guest_phone=payload.guest_phone,
+        link_key_hash=key_hash,
+        link_expires_at=expires_at,
+        consent_at=now,
+        consent_version=payload.consent_version,
+    )
+
+    return PublicTicketCreatedResponse(
+        id=ticket.id,
+        ticket_number=ticket.ticket_number,
+        status=ticket.status,
+        original_query=ticket.original_query,
+        category=ticket.category,
+        link_key=raw_key,
+        private_url=f"/tickets/{ticket.ticket_number}#key={raw_key}",
+        link_expires_at=expires_at,
+        created_at=ticket.created_at,
+    )
+
+
+@router.get(
+    "/tickets/{ticket_number}",
+    response_model=PublicTicketDetailResponse,
+)
+def get_public_ticket(
+    ticket_number: str,
+    key: str | None = Query(default=None),
+    x_ticket_key: str | None = Header(default=None),
+    current_user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    ticket = tickets_repo.get_by_ticket_number(db, ticket_number)
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+
+    provided_key = x_ticket_key or key
+    verify_ticket_link_or_user(ticket, provided_key, current_user)
+
+    calls = calls_repo.list_for_ticket(db, ticket_id=ticket.id)
+
+    latest_resolution = None
+    latest_summary = None
+    if calls:
+        latest_analysis = db.scalar(
+            select(CallAnalysis)
+            .where(CallAnalysis.call_id == calls[0].id)
+        )
+        if latest_analysis is not None:
+            latest_resolution = latest_analysis.resolution
+            latest_summary = latest_analysis.summary
+
+    return PublicTicketDetailResponse(
+        id=ticket.id,
+        ticket_number=ticket.ticket_number,
+        status=ticket.status,
+        original_query=ticket.original_query,
+        category=ticket.category,
+        consent_at=ticket.consent_at,
+        consent_version=ticket.consent_version,
+        created_at=ticket.created_at,
+        updated_at=ticket.updated_at,
+        calls=calls,
+        latest_resolution=latest_resolution,
+        latest_summary=latest_summary,
+    )
+
+
+@router.post(
+    "/tickets/{ticket_number}/calls",
+    response_model=CallResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_public_ticket_call(
+    ticket_number: str,
+    payload: CallCreate | None = None,
+    key: str | None = Query(default=None),
+    x_ticket_key: str | None = Header(default=None),
+    current_user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    ticket = tickets_repo.get_by_ticket_number(db, ticket_number)
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+
+    provided_key = x_ticket_key or key
+    verify_ticket_link_or_user(ticket, provided_key, current_user)
+
+    transport = payload.transport if payload else CallTransport.BROWSER
+    return calls_repo.create(db, ticket_id=ticket.id, transport=transport)
+
+
+@router.post(
+    "/leads",
+    response_model=LeadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_lead(
+    payload: LeadCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    _check_rate_limit(request, "public_lead")
+
+    lead = Lead(
+        name=payload.name.strip(),
+        email=payload.email.strip().lower() if payload.email else None,
+        phone=payload.phone.strip() if payload.phone else None,
+        company=payload.company.strip() if payload.company else None,
+        message=payload.message.strip(),
+        service_interest=(
+            payload.service_interest.strip().lower()
+            if payload.service_interest
+            else None
+        ),
+        consent=payload.consent,
+    )
+    db.add(lead)
+    db.commit()
+    db.refresh(lead)
+    return lead

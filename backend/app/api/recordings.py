@@ -3,7 +3,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.core.dependencies import get_current_user
+from app.core.dependencies import (
+    CallAccessActor,
+    get_call_or_worker_actor,
+    get_current_user,
+)
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.recording import (
@@ -64,12 +68,22 @@ def create_upload_url(
     call_id: UUID,
     payload: RecordingUploadRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    actor: CallAccessActor = Depends(get_call_or_worker_actor),
     storage=Depends(get_storage_or_503),
 ):
+    is_worker_or_session = actor.actor_type in {"voice_worker", "voice_session"}
+    user_id = actor.user.id if actor.user else None
+    user_role = actor.user.role if actor.user else None
     try:
         return service.create_upload_url(
-            db, current_user.id, call_id, payload.format, storage
+            db,
+            user_id,
+            call_id,
+            payload.format,
+            storage,
+            user_role=user_role,
+            is_worker_or_session=is_worker_or_session,
+            session_call_id=actor.session_call_id,
         )
     except CallNotFoundError:
         raise _call_not_found()
@@ -86,17 +100,23 @@ def complete_upload(
     call_id: UUID,
     payload: RecordingCompleteRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    actor: CallAccessActor = Depends(get_call_or_worker_actor),
     storage=Depends(get_storage_or_503),
 ):
+    is_worker_or_session = actor.actor_type in {"voice_worker", "voice_session"}
+    user_id = actor.user.id if actor.user else None
+    user_role = actor.user.role if actor.user else None
     try:
         return service.complete_upload(
             db,
-            current_user.id,
+            user_id,
             call_id,
             payload.object_key,
             payload.duration_seconds,
             storage,
+            user_role=user_role,
+            is_worker_or_session=is_worker_or_session,
+            session_call_id=actor.session_call_id,
         )
     except CallNotFoundError:
         raise _call_not_found()
@@ -126,7 +146,9 @@ def get_recording(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        return service.get_recording(db, current_user.id, call_id)
+        return service.get_recording(
+            db, current_user.id, call_id, user_role=current_user.role
+        )
     except CallNotFoundError:
         raise _call_not_found()
     except RecordingNotFoundError:
@@ -144,7 +166,13 @@ def get_playback_url(
     storage=Depends(get_storage_or_503),
 ):
     try:
-        return service.get_playback_url(db, current_user.id, call_id, storage)
+        return service.get_playback_url(
+            db,
+            current_user.id,
+            call_id,
+            storage,
+            user_role=current_user.role,
+        )
     except CallNotFoundError:
         raise _call_not_found()
     except RecordingNotFoundError:

@@ -1,9 +1,11 @@
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models.recording import Recording
 
 
@@ -20,11 +22,15 @@ def create(
     duration_seconds: int | None,
     format: str,
 ) -> Recording:
+    delete_after = datetime.now(timezone.utc) + timedelta(
+        days=settings.recording_retention_days
+    )
     recording = Recording(
         call_id=call_id,
         storage_url=storage_key,
         duration_seconds=duration_seconds,
         format=format,
+        delete_after=delete_after,
     )
     db.add(recording)
     try:

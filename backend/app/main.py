@@ -1,12 +1,16 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+import app.models  # noqa: F401
+from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.calls import router as calls_router
+from app.api.public import router as public_router
+from app.api.recordings import router as recordings_router
 from app.api.tickets import router as tickets_router
 from app.api.transcripts import router as transcripts_router
+from app.api.voice import router as voice_router
 from app.core.config import settings
-from app.api.recordings import router as recordings_router
 
 app = FastAPI(title="Agentic AI Voice Support API")
 
@@ -16,15 +20,24 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Ticket-Key",
+        "X-Voice-Worker-Key",
+    ],
 )
 
 app.include_router(auth_router)
+app.include_router(public_router)
 app.include_router(tickets_router)
 app.include_router(calls_router)
+app.include_router(voice_router)
 app.include_router(transcripts_router)
 app.include_router(recordings_router)
+app.include_router(admin_router)
+
 
 @app.get("/health")
 def health():

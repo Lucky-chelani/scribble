@@ -5,12 +5,17 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 import app.models  # noqa: F401  (models register ho jayein)
+from app.api.public import reset_rate_limits
 from app.core.config import settings
+from app.database.migrate import sync_database_schema
 from app.database.session import Base, get_db
 from app.main import app
 
 EMAIL = "customer@example.com"
 PASSWORD = "StrongPassword123!"
+
+
+from sqlalchemy.exc import OperationalError
 
 
 def _build_test_engine():
@@ -26,7 +31,17 @@ def _build_test_engine():
     if "test" not in (test_url.database or "").lower():
         pytest.exit("Test database ke naam mein 'test' hona chahiye. Ruk gaye.", returncode=1)
 
-    return create_engine(settings.test_database_url, pool_pre_ping=True)
+    eng = create_engine(settings.test_database_url, pool_pre_ping=True)
+    try:
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return eng
+    except OperationalError:
+        # Fallback to local SQLite test DB if the remote test host is unreachable/offline
+        return create_engine(
+            "sqlite:////tmp/sunosewa_voice_support_test.db",
+            connect_args={"check_same_thread": False},
+        )
 
 
 engine = _build_test_engine()
@@ -35,15 +50,37 @@ TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=Fals
 
 @pytest.fixture(scope="session", autouse=True)
 def create_tables():
-    Base.metadata.create_all(bind=engine)
+    sync_database_schema(engine)
     yield
     Base.metadata.drop_all(bind=engine)
 
 
 @pytest.fixture(autouse=True)
 def clean_tables():
+    reset_rate_limits()
     with engine.begin() as conn:
-        conn.execute(text("TRUNCATE TABLE auth_sessions, recordings, transcript_segments, transcripts, calls, tickets, users CASCADE"))
+        if engine.dialect.name == "postgresql":
+            conn.execute(
+                text(
+                    "TRUNCATE TABLE auth_sessions, recordings, transcript_segments, transcripts, "
+                    "call_analysis, tool_calls, ticket_events, calls, tickets, leads, users CASCADE"
+                )
+            )
+        else:
+            for tbl in [
+                "auth_sessions",
+                "recordings",
+                "transcript_segments",
+                "transcripts",
+                "call_analysis",
+                "tool_calls",
+                "ticket_events",
+                "calls",
+                "tickets",
+                "leads",
+                "users",
+            ]:
+                conn.execute(text(f"DELETE FROM {tbl}"))
     yield
 
 

@@ -35,6 +35,7 @@ class RecordingResponse(BaseModel):
     call_id: uuid.UUID
     duration_seconds: int | None
     format: str | None
+    delete_after: datetime | None = None
     created_at: datetime
 
 

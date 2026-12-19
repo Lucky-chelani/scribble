@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     s3_region: str = "auto"
     recording_url_expires_seconds: int = 900
     recording_max_bytes: int = 104857600
+    recording_retention_days: int = 90
+
+    voice_session_expire_minutes: int = 15
+    ticket_link_expire_days: int = 30
+    voice_worker_secret: str | None = None
+    default_model_version: str = "claude-opus-5.5-low"
+    default_prompt_version: str = "v1.0"
     
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",

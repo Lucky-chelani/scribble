@@ -87,7 +87,10 @@ class AuthService:
             self.sessions.revoke_all_for_user(db, session.user_id)
             raise InvalidRefreshTokenError()
 
-        if session.expires_at <= datetime.now(timezone.utc):
+        expires_at = session.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= datetime.now(timezone.utc):
             raise InvalidRefreshTokenError()
 
         # Rotation: purani session revoke, nayi issue.

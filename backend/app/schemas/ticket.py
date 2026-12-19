@@ -21,7 +21,9 @@ class TicketResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    user_id: UUID
+    ticket_number: str
+    user_id: UUID | None = None
+    assigned_to: UUID | None = None
     original_query: str
     category: str | None
     status: str
@@ -33,6 +35,7 @@ class TicketListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    ticket_number: str
     original_query: str
     category: str | None
     status: str

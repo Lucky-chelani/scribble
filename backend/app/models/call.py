@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, ForeignKey, String, func
 from sqlalchemy.orm import Mapped, mapped_column
@@ -13,10 +13,24 @@ class CallStatus:
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    ABANDONED = "abandoned"
 
 
 class CallTransport:
     BROWSER = "browser"
+    PHONE = "phone"
+
+
+class ConversationStep:
+    GREET_AND_NOTIFY = "greet_and_notify"
+    VERIFY_CUSTOMER = "verify_customer"
+    UNDERSTAND_ISSUE = "understand_issue"
+    COLLECT_DETAILS = "collect_details"
+    CHECK_BACKEND = "check_backend"
+    GIVE_SOLUTION = "give_solution"
+    CONFIRM_RESULT = "confirm_result"
+    HAND_OVER = "hand_over"
+    END_CALL = "end_call"
 
 
 class Call(Base):
@@ -55,8 +69,41 @@ class Call(Base):
         default=CallTransport.BROWSER,
     )
 
+    provider_call_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    masked_number: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+    )
+
+    end_reason: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    model_version: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    prompt_version: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    current_step: Mapped[str] = mapped_column(
+        String(50),
+        nullable=False,
+        default=ConversationStep.GREET_AND_NOTIFY,
+        server_default=ConversationStep.GREET_AND_NOTIFY,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
         server_default=func.now(),
         nullable=False,
     )

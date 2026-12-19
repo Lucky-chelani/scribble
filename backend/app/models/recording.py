@@ -18,6 +18,9 @@ class Recording(Base):
     storage_url: Mapped[str] = mapped_column(Text, nullable=False)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     format: Mapped[str | None] = mapped_column(String, nullable=True)
+    delete_after: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
