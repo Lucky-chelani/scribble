@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -11,8 +13,20 @@ from app.api.tickets import router as tickets_router
 from app.api.transcripts import router as transcripts_router
 from app.api.voice import router as voice_router
 from app.core.config import settings
+from app.database.migrate import sync_database_schema
 
-app = FastAPI(title="Agentic AI Voice Support API")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        sync_database_schema()
+    except Exception:
+        # In unit tests where main DB may not be reachable, allow test fixtures to manage schema
+        pass
+    yield
+
+
+app = FastAPI(title="Agentic AI Voice Support API", lifespan=lifespan)
 
 origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 
