@@ -387,25 +387,173 @@ def admin_create_outbound_call(
     return call
 
 
-@router.post(
+@router.api_route(
     "/api/telephony/exotel/status-callback",
-    response_model=CallResponse,
+    methods=["GET", "POST"],
 )
-def exotel_status_callback(
-    payload: ExotelStatusCallbackRequest,
+async def exotel_status_callback(
+    request: Request,
     db: Session = Depends(get_db),
 ):
-    call = telephony_service.handle_status_webhook(
-        db,
-        provider_call_id=payload.provider_call_id,
-        exotel_status=payload.status,
-    )
-    if call is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Call not found for provider_call_id",
+    """Handles Exotel Voice Agents Session Start, Test URL pings, and Call Status callbacks."""
+    data: dict = dict(request.query_params)
+    if request.method == "POST":
+        raw_bytes = await request.body()
+        if raw_bytes:
+            try:
+                parsed = json.loads(raw_bytes)
+                if isinstance(parsed, dict):
+                    data.update(parsed)
+            except Exception:
+                try:
+                    form = await request.form()
+                    data.update(dict(form))
+                except Exception:
+                    pass
+
+    provider_call_id = str(
+        data.get("provider_call_id")
+        or data.get("CallSid")
+        or data.get("call_sid")
+        or data.get("session_id")
+        or data.get("call_id")
+        or ""
+    ).strip()
+    status_val = str(
+        data.get("status")
+        or data.get("Status")
+        or data.get("DialCallStatus")
+        or data.get("event")
+        or "in-progress"
+    ).strip()
+    caller_phone = str(
+        data.get("from")
+        or data.get("From")
+        or data.get("caller_id")
+        or data.get("phone")
+        or data.get("customer_phone")
+        or ""
+    ).strip()
+
+    call = None
+    if provider_call_id:
+        call = telephony_service.handle_status_webhook(
+            db,
+            provider_call_id=provider_call_id,
+            exotel_status=status_val,
         )
-    return call
+
+    # Find matching ticket by call, caller phone, or latest open ticket for Session Start context
+    ticket = None
+    if call is not None:
+        ticket = db.get(Ticket, call.ticket_id)
+    if ticket is None and caller_phone:
+        digits = "".join(ch for ch in caller_phone if ch.isdigit())[-10:]
+        if digits:
+            ticket = db.scalar(
+                select(Ticket)
+                .where(Ticket.guest_phone.ilike(f"%{digits}%"))
+                .order_by(Ticket.created_at.desc())
+            )
+    if ticket is None:
+        ticket = db.scalar(
+            select(Ticket).order_by(Ticket.created_at.desc())
+        )
+
+    if call is not None:
+        payload_out = CallResponse.model_validate(call).model_dump(mode="json")
+    else:
+        payload_out = {
+            "status": status_val or "ok",
+            "provider_call_id": provider_call_id or "exotel-session-test",
+        }
+
+    if ticket is not None:
+        payload_out.update(
+            {
+                "ticket_id": str(ticket.id),
+                "ticket_number": ticket.ticket_number,
+                "ticket_status": ticket.status,
+                "customer_name": ticket.guest_name or "Customer",
+                "original_query": ticket.original_query,
+                "category": ticket.category or "payment",
+            }
+        )
+    else:
+        payload_out.update(
+            {
+                "ticket_number": "TKT-2026-00001",
+                "ticket_status": "open",
+                "customer_name": "Customer",
+                "original_query": "Payment deducted but order not created",
+                "category": "payment",
+            }
+        )
+
+    return payload_out
+
+
+@router.api_route(
+    "/api/telephony/exotel/converse",
+    methods=["GET", "POST"],
+)
+async def exotel_voicebot_converse_webhook(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Webhook for Exotel Voicebot Workflow / Function nodes: runs RAG + database payment/order tools and returns spoken reply."""
+    data: dict = dict(request.query_params)
+    if request.method == "POST":
+        raw_bytes = await request.body()
+        if raw_bytes:
+            try:
+                parsed = json.loads(raw_bytes)
+                if isinstance(parsed, dict):
+                    data.update(parsed)
+            except Exception:
+                pass
+
+    user_text = str(
+        data.get("customer_text")
+        or data.get("text")
+        or data.get("query")
+        or data.get("utterance")
+        or data.get("transaction_id")
+        or "__start__"
+    ).strip()
+
+    ticket = db.scalar(select(Ticket).order_by(Ticket.created_at.desc()))
+    if ticket is None:
+        ticket = tickets_repo.create_guest(
+            db,
+            original_query="My payment was deducted from my account but the order was not created.",
+            category="payment",
+            guest_name="Exotel Caller",
+            guest_email=None,
+            guest_phone=str(data.get("from") or "+919876543210"),
+            link_key_hash=f"exotel-{uuid.uuid4().hex}",
+            link_expires_at=datetime.now(),
+            consent_at=datetime.now(),
+            consent_version="v1.0",
+        )
+
+    calls = calls_repo.list_for_ticket(db, ticket_id=ticket.id)
+    call = calls[0] if calls else calls_repo.create(db, ticket_id=ticket.id, transport=CallTransport.PHONE)
+
+    turn = rag_service.converse_turn(
+        db,
+        call=call,
+        ticket=ticket,
+        customer_text=user_text,
+    )
+    return {
+        "status": "ok",
+        "reply_text": turn["reply_text"],
+        "ticket_number": turn["ticket_number"],
+        "ticket_status": turn["ticket_status"],
+        "call_status": turn["call_status"],
+        "should_end_call": turn["should_end_call"],
+    }
 
 
 @router.get(

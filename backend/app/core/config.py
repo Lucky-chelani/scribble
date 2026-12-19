@@ -37,9 +37,16 @@ class Settings(BaseSettings):
     exotel_app_id: str | None = None
 
     twilio_account_sid: str | None = None
+    twilio_api_key_sid: str | None = None
     twilio_auth_token: str | None = None
     twilio_phone_number: str | None = None
     public_base_url: str = "https://sunosewaai-backend.onrender.com"
+
+    bland_api_key: str | None = None
+    vapi_api_key: str | None = None
+    vapi_phone_number_id: str | None = None
+    bolna_api_key: str | None = None
+    bolna_agent_id: str | None = None
 
     groq_api_key: str | None = None
     gemini_api_key: str | None = None
