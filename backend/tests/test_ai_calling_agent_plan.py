@@ -461,24 +461,39 @@ def test_admin_routes_enforce_staff_role_and_manage_tickets(client, db_session):
     assert outbound_r.json()["masked_number"] == "******3210"
 
 
-def test_exotel_telephony_websocket(client):
-    with client.websocket_connect("/api/telephony/exotel") as ws:
-        ready = ws.receive_json()
-        assert ready["event"] == "ready"
-        ws.send_json({"event": "start", "stream_sid": "exotel-stream-1"})
-        started = ws.receive_json()
-        assert started["event"] == "started"
-        assert "AI assistant" in started["notice"]
-        ws.send_json({"event": "dtmf", "dtmf": {"digit": "1"}})
-        dtmf = ws.receive_json()
-        assert dtmf == {"event": "dtmf_received", "digit": "1"}
-        ws.send_json({"event": "stop"})
-        stopped = ws.receive_json()
-        assert stopped["event"] == "stopped"
+def test_twilio_voice_and_gather_webhooks(client, db_session):
+    pub_r = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": QUERY,
+            "category": "payment",
+            "guest_name": "Arjun Nair",
+            "guest_phone": "+919876543210",
+            "consent": True,
+        },
+    )
+    assert pub_r.status_code == 201, pub_r.text
+    call_id = pub_r.json()["auto_call"]["id"]
+
+    # 1. Opening TwiML voice webhook
+    v_resp = client.post(f"/api/telephony/twilio/voice?call_id={call_id}")
+    assert v_resp.status_code == 200
+    assert "<Response>" in v_resp.text
+    assert "<Gather" in v_resp.text
+    assert "Arjun Nair" in v_resp.text
+
+    # 2. Gather webhook with spoken customer turn
+    g_resp = client.post(
+        f"/api/telephony/twilio/gather?call_id={call_id}",
+        data={"SpeechResult": "My transaction ID is TXN-1001"},
+    )
+    assert g_resp.status_code == 200
+    assert "TXN-1001" in g_resp.text
+    assert "ORD-1001" in g_resp.text
 
 
 def test_auto_outbound_call_on_public_and_authenticated_ticket_creation(client, db_session):
-    # 1. Public guest ticket with guest_phone -> auto-triggers outbound phone call
+    # 1. Public guest ticket with guest_phone -> auto-triggers outbound phone call via Twilio
     pub_r = client.post(
         "/api/public/tickets",
         json={
@@ -494,21 +509,21 @@ def test_auto_outbound_call_on_public_and_authenticated_ticket_creation(client, 
     assert pub_body["auto_call"] is not None
     assert pub_body["auto_call"]["transport"] == "phone"
     assert pub_body["auto_call"]["masked_number"] == "******7766"
-    assert pub_body["auto_call"]["provider_call_id"].startswith("exotel-auto-")
+    assert pub_body["auto_call"]["provider_call_id"].startswith("twilio-")
     provider_call_id = pub_body["auto_call"]["provider_call_id"]
 
-    # Exotel status callback updates the auto-triggered call status
+    # Twilio status callback updates the auto-triggered call status
     cb_r = client.post(
-        "/api/telephony/exotel/status-callback",
-        json={"provider_call_id": provider_call_id, "status": "in-progress"},
+        "/api/telephony/twilio/status-callback",
+        json={"CallSid": provider_call_id, "CallStatus": "in-progress"},
     )
     assert cb_r.status_code == 200, cb_r.text
     assert cb_r.json()["status"] == "in_progress"
     assert cb_r.json()["started_at"] is not None
 
     cb_end = client.post(
-        "/api/telephony/exotel/status-callback",
-        json={"provider_call_id": provider_call_id, "status": "completed"},
+        "/api/telephony/twilio/status-callback",
+        json={"CallSid": provider_call_id, "CallStatus": "completed"},
     )
     assert cb_end.status_code == 200, cb_end.text
     assert cb_end.json()["status"] == "completed"
@@ -530,7 +545,7 @@ def test_auto_outbound_call_on_public_and_authenticated_ticket_creation(client, 
     assert auth_body["auto_call"] is not None
     assert auth_body["auto_call"]["transport"] == "phone"
     assert auth_body["auto_call"]["masked_number"] == "******5678"
-    assert auth_body["auto_call"]["provider_call_id"].startswith("exotel-auto-")
+    assert auth_body["auto_call"]["provider_call_id"].startswith("twilio-")
 
     # Subsequent ticket by same user (whose phone is now saved on profile) also auto-triggers call!
     auth_r2 = client.post(

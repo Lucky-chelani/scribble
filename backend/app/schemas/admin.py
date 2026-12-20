@@ -75,11 +75,6 @@ class OutboundCallRequest(BaseModel):
     call_purpose: Literal["service", "promotional"] = "service"
 
 
-class ExotelStatusCallbackRequest(BaseModel):
-    provider_call_id: str = Field(min_length=1, max_length=255)
-    status: str = Field(min_length=1, max_length=60)
-
-
 class KnowledgeChunkCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

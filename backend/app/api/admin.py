@@ -1,30 +1,15 @@
-import json
-import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from decimal import Decimal
-from xml.sax.saxutils import escape as xml_escape
-
-from fastapi import (
-    APIRouter,
-    Depends,
-    HTTPException,
-    Query,
-    Request,
-    Response,
-    WebSocket,
-    WebSocketDisconnect,
-    status,
-)
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import require_admin, require_staff
-from app.core.security import mask_phone
 from app.database.session import get_db
-from app.models.call import Call, CallTransport
+from app.models.call import Call
 from app.models.call_analysis import CallAnalysis
 from app.models.order import OrderRecord
 from app.models.payment import PaymentRecord
@@ -40,7 +25,6 @@ from app.schemas.admin import (
     AdminTicketListResponse,
     AdminTicketUpdate,
     AnalyticsOverviewResponse,
-    ExotelStatusCallbackRequest,
     KnowledgeChunkCreate,
     KnowledgeChunkResponse,
     OrderRecordCreate,
@@ -55,7 +39,7 @@ from app.schemas.ticket import TicketResponse
 from app.services.rag_service import RAGService
 from app.services.telephony_service import TelephonyService
 
-router = APIRouter(tags=["Admin & Telephony"])
+router = APIRouter(prefix="/api/admin", tags=["Admin"])
 
 tickets_repo = TicketRepository()
 calls_repo = CallRepository()
@@ -78,10 +62,7 @@ def _resolve_ticket(db: Session, identifier: str) -> Ticket:
     return ticket
 
 
-@router.get(
-    "/api/admin/tickets",
-    response_model=AdminTicketListResponse,
-)
+@router.get("/tickets", response_model=AdminTicketListResponse)
 def admin_list_tickets(
     q: str | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
@@ -134,10 +115,7 @@ def admin_list_tickets(
     }
 
 
-@router.get(
-    "/api/admin/tickets/{ticket_id}",
-    response_model=AdminTicketDetailResponse,
-)
+@router.get("/tickets/{ticket_id}", response_model=AdminTicketDetailResponse)
 def admin_get_ticket_detail(
     ticket_id: str,
     current_user: User = Depends(require_staff),
@@ -170,10 +148,7 @@ def admin_get_ticket_detail(
     )
 
 
-@router.patch(
-    "/api/admin/tickets/{ticket_id}",
-    response_model=TicketResponse,
-)
+@router.patch("/tickets/{ticket_id}", response_model=TicketResponse)
 def admin_update_ticket(
     ticket_id: str,
     payload: AdminTicketUpdate,
@@ -209,8 +184,10 @@ def admin_update_ticket(
     new_status = payload.status if payload.status is not None else ticket.status
     ticket.status = new_status
 
-    event_type = "status_changed" if payload.status and payload.status != old_status else (
-        "assigned" if payload.assigned_to is not None else "updated"
+    event_type = (
+        "status_changed"
+        if payload.status and payload.status != old_status
+        else ("assigned" if payload.assigned_to is not None else "updated")
     )
     db.add(
         TicketEvent(
@@ -228,10 +205,7 @@ def admin_update_ticket(
     return ticket
 
 
-@router.get(
-    "/api/admin/analytics/overview",
-    response_model=AnalyticsOverviewResponse,
-)
+@router.get("/analytics/overview", response_model=AnalyticsOverviewResponse)
 def admin_analytics_overview(
     from_date: datetime | None = Query(default=None),
     to_date: datetime | None = Query(default=None),
@@ -247,7 +221,6 @@ def admin_analytics_overview(
         ticket_filters.append(Ticket.created_at <= to_date)
         call_filters.append(Call.created_at <= to_date)
 
-    # Tickets aggregation
     t_stmt = select(Ticket)
     if ticket_filters:
         t_stmt = t_stmt.where(*ticket_filters)
@@ -267,7 +240,6 @@ def admin_analytics_overview(
         cat = t.category or "uncategorized"
         tickets_by_category[cat] = tickets_by_category.get(cat, 0) + 1
 
-    # Calls aggregation
     c_stmt = select(Call)
     if call_filters:
         c_stmt = c_stmt.where(*call_filters)
@@ -306,7 +278,6 @@ def admin_analytics_overview(
         round((escalated_count / total_tickets) * 100.0, 2) if total_tickets else 0.0
     )
 
-    # Call analysis sentiment & intent breakdown
     analyses = list(db.scalars(select(CallAnalysis)).all())
     sentiment_breakdown: dict[str, int] = {}
     top_intents: dict[str, int] = {}
@@ -336,7 +307,7 @@ def admin_analytics_overview(
 
 
 @router.post(
-    "/api/admin/calls/outbound",
+    "/calls/outbound",
     response_model=CallResponse,
     status_code=status.HTTP_201_CREATED,
 )
@@ -345,11 +316,10 @@ def admin_create_outbound_call(
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    # TRAI number series rules (Pages 16-17): Leave promotional calls out; only service calls about open tickets
     if payload.call_purpose == "promotional" or payload.caller_id_series == "140":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Promotional outbound calls (140 series) are not permitted; only 1600/1601 service calls are allowed",
+            detail="Promotional outbound calls (140 series) are not permitted; only service calls are allowed",
         )
 
     ticket = tickets_repo.get_by_id(db, payload.ticket_id)
@@ -364,238 +334,22 @@ def admin_create_outbound_call(
             detail="Outbound service calls can only be placed for open or in-progress tickets",
         )
 
-    call = Call(
-        ticket_id=ticket.id,
-        transport=CallTransport.PHONE,
-        provider_call_id=f"exotel-out-{uuid.uuid4().hex[:12]}",
-        masked_number=mask_phone(payload.customer_phone),
+    call = telephony_service.auto_trigger_outbound_call(
+        db,
+        ticket=ticket,
+        phone_number=payload.customer_phone,
+        actor_id=current_user.id,
+        actor_type=current_user.role,
     )
-    db.add(call)
-    db.add(
-        TicketEvent(
-            ticket_id=ticket.id,
-            actor_id=current_user.id,
-            actor_type=current_user.role,
-            event_type="outbound_call_queued",
-            from_status=ticket.status,
-            to_status=ticket.status,
-            note=f"Outbound phone call queued on {payload.caller_id_series} series to {mask_phone(payload.customer_phone)}",
+    if call is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid customer phone number",
         )
-    )
-    db.commit()
-    db.refresh(call)
     return call
 
 
-@router.api_route(
-    "/api/telephony/exotel/status-callback",
-    methods=["GET", "POST"],
-)
-async def exotel_status_callback(
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Handles Exotel Voice Agents Session Start, Test URL pings, and Call Status callbacks."""
-    data: dict = dict(request.query_params)
-    if request.method == "POST":
-        raw_bytes = await request.body()
-        if raw_bytes:
-            try:
-                parsed = json.loads(raw_bytes)
-                if isinstance(parsed, dict):
-                    data.update(parsed)
-            except Exception:
-                try:
-                    form = await request.form()
-                    data.update(dict(form))
-                except Exception:
-                    pass
-
-    provider_call_id = str(
-        data.get("provider_call_id")
-        or data.get("CallSid")
-        or data.get("call_sid")
-        or data.get("session_id")
-        or data.get("call_id")
-        or ""
-    ).strip()
-    status_val = str(
-        data.get("status")
-        or data.get("Status")
-        or data.get("DialCallStatus")
-        or data.get("event")
-        or "in-progress"
-    ).strip()
-    caller_phone = str(
-        data.get("contact_uri")
-        or data.get("from")
-        or data.get("From")
-        or data.get("caller_id")
-        or data.get("phone")
-        or data.get("customer_phone")
-        or ""
-    ).strip()
-
-    call = None
-    if provider_call_id:
-        call = telephony_service.handle_status_webhook(
-            db,
-            provider_call_id=provider_call_id,
-            exotel_status=status_val,
-        )
-
-    # Find matching ticket by call, caller phone, or latest open ticket for Session Start context
-    ticket = None
-    if call is not None:
-        ticket = db.get(Ticket, call.ticket_id)
-    if ticket is None and caller_phone:
-        digits = "".join(ch for ch in caller_phone if ch.isdigit())[-10:]
-        if digits:
-            ticket = db.scalar(
-                select(Ticket)
-                .where(Ticket.guest_phone.ilike(f"%{digits}%"))
-                .order_by(Ticket.created_at.desc())
-            )
-    if ticket is None:
-        ticket = db.scalar(
-            select(Ticket).order_by(Ticket.created_at.desc())
-        )
-
-    # If Exotel sends post-call transcript_summary / sentiment / disposition, save CallAnalysis
-    transcript_summary = data.get("transcript_summary")
-    if transcript_summary and call is not None and ticket is not None:
-        from app.schemas.voice import CallAnalysisCreate
-        from app.services.voice_service import VoiceService
-
-        raw_sent = str(data.get("sentiment") or "neutral").lower()
-        sentiment_val = raw_sent if raw_sent in {"positive", "neutral", "negative"} else "neutral"
-        disp = str(data.get("disposition") or "").lower()
-        res_val = "escalated" if data.get("transfer_reason") or "escalat" in disp else (
-            "resolved" if "resolv" in disp or "complet" in disp else "unresolved"
-        )
-        VoiceService().save_analysis(
-            db,
-            call,
-            ticket,
-            CallAnalysisCreate(
-                summary=str(transcript_summary),
-                intent=ticket.category or "support",
-                sentiment=sentiment_val,  # type: ignore[arg-type]
-                resolution=res_val,  # type: ignore[arg-type]
-                escalation_reason=str(data.get("transfer_reason")) if data.get("transfer_reason") else None,
-                confidence=0.95,
-            ),
-        )
-
-    if call is not None:
-        payload_out = CallResponse.model_validate(call).model_dump(mode="json")
-    else:
-        payload_out = {
-            "status": status_val or "ok",
-            "provider_call_id": provider_call_id or "exotel-session-test",
-        }
-
-    if ticket is not None:
-        ticket_vars = {
-            "ticket_id": str(ticket.id),
-            "ticket_number": ticket.ticket_number,
-            "ticket_status": ticket.status,
-            "customer_name": ticket.guest_name or "Customer",
-            "original_query": ticket.original_query,
-            "category": ticket.category or "payment",
-        }
-    else:
-        ticket_vars = {
-            "ticket_number": "TKT-2026-00001",
-            "ticket_status": "open",
-            "customer_name": "Customer",
-            "original_query": "Payment deducted but order not created",
-            "category": "payment",
-        }
-
-    payload_out.update(ticket_vars)
-    # Exotel Voice Agents requires http_code (int) in the webhook JSON response
-    payload_out["http_code"] = 200
-    payload_out["message"] = "success"
-    payload_out["session_constants"] = ticket_vars
-    payload_out["custom_params"] = ticket_vars
-    payload_out["entities"] = ticket_vars
-    return payload_out
-
-
-@router.api_route(
-    "/api/telephony/exotel/converse",
-    methods=["GET", "POST"],
-)
-async def exotel_voicebot_converse_webhook(
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Webhook for Exotel Voicebot Workflow / Function nodes: runs RAG + database payment/order tools and returns spoken reply."""
-    data: dict = dict(request.query_params)
-    if request.method == "POST":
-        raw_bytes = await request.body()
-        if raw_bytes:
-            try:
-                parsed = json.loads(raw_bytes)
-                if isinstance(parsed, dict):
-                    data.update(parsed)
-            except Exception:
-                pass
-
-    user_text = str(
-        data.get("customer_text")
-        or data.get("text")
-        or data.get("query")
-        or data.get("utterance")
-        or data.get("transaction_id")
-        or "__start__"
-    ).strip()
-
-    ticket = db.scalar(select(Ticket).order_by(Ticket.created_at.desc()))
-    if ticket is None:
-        ticket = tickets_repo.create_guest(
-            db,
-            original_query="My payment was deducted from my account but the order was not created.",
-            category="payment",
-            guest_name="Exotel Caller",
-            guest_email=None,
-            guest_phone=str(data.get("from") or "+919876543210"),
-            link_key_hash=f"exotel-{uuid.uuid4().hex}",
-            link_expires_at=datetime.now(),
-            consent_at=datetime.now(),
-            consent_version="v1.0",
-        )
-
-    calls = calls_repo.list_for_ticket(db, ticket_id=ticket.id)
-    call = calls[0] if calls else calls_repo.create(db, ticket_id=ticket.id, transport=CallTransport.PHONE)
-
-    turn = rag_service.converse_turn(
-        db,
-        call=call,
-        ticket=ticket,
-        customer_text=user_text,
-    )
-    return {
-        "http_code": 200,
-        "status": "ok",
-        "reply_text": turn["reply_text"],
-        "ticket_number": turn["ticket_number"],
-        "ticket_status": turn["ticket_status"],
-        "call_status": turn["call_status"],
-        "should_end_call": turn["should_end_call"],
-        "session_constants": {
-            "reply_text": turn["reply_text"],
-            "ticket_number": turn["ticket_number"],
-            "ticket_status": turn["ticket_status"],
-        },
-    }
-
-
-@router.get(
-    "/api/admin/knowledge",
-    response_model=list[KnowledgeChunkResponse],
-)
+@router.get("/knowledge", response_model=list[KnowledgeChunkResponse])
 def admin_list_knowledge(
     current_user: User = Depends(require_staff),
     db: Session = Depends(get_db),
@@ -604,7 +358,7 @@ def admin_list_knowledge(
 
 
 @router.post(
-    "/api/admin/knowledge",
+    "/knowledge",
     response_model=KnowledgeChunkResponse,
     status_code=status.HTTP_201_CREATED,
 )
@@ -622,10 +376,7 @@ def admin_add_knowledge(
     )
 
 
-@router.get(
-    "/api/admin/payments",
-    response_model=list[PaymentRecordResponse],
-)
+@router.get("/payments", response_model=list[PaymentRecordResponse])
 def admin_list_payments(
     current_user: User = Depends(require_staff),
     db: Session = Depends(get_db),
@@ -638,7 +389,7 @@ def admin_list_payments(
 
 
 @router.post(
-    "/api/admin/payments",
+    "/payments",
     response_model=PaymentRecordResponse,
     status_code=status.HTTP_201_CREATED,
 )
@@ -674,10 +425,7 @@ def admin_create_payment(
     return rec
 
 
-@router.get(
-    "/api/admin/orders",
-    response_model=list[OrderRecordResponse],
-)
+@router.get("/orders", response_model=list[OrderRecordResponse])
 def admin_list_orders(
     current_user: User = Depends(require_staff),
     db: Session = Depends(get_db),
@@ -690,7 +438,7 @@ def admin_list_orders(
 
 
 @router.post(
-    "/api/admin/orders",
+    "/orders",
     response_model=OrderRecordResponse,
     status_code=status.HTTP_201_CREATED,
 )
@@ -722,125 +470,3 @@ def admin_create_order(
     db.commit()
     db.refresh(rec)
     return rec
-
-
-@router.post("/api/telephony/twilio/voice")
-async def twilio_voice_webhook(
-    call_id: UUID = Query(...),
-    db: Session = Depends(get_db),
-):
-    """Twilio TwiML webhook: speaks the AI opening greeting and gathers speech from the customer."""
-    call = db.get(Call, call_id)
-    if call is None:
-        return Response(
-            content='<?xml version="1.0" encoding="UTF-8"?><Response><Say>Call not found.</Say><Hangup/></Response>',
-            media_type="application/xml",
-        )
-    ticket = db.get(Ticket, call.ticket_id)
-    turn = rag_service.converse_turn(
-        db, call=call, ticket=ticket, customer_text="__start__"
-    )
-    reply_xml = xml_escape(turn["reply_text"])
-    gather_url = f"/api/telephony/twilio/gather?call_id={call.id}"
-    twiml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response>"
-        f'<Gather input="speech" language="en-IN" speechTimeout="auto" action="{gather_url}" method="POST">'
-        f'<Say language="en-IN">{reply_xml}</Say>'
-        "</Gather>"
-        "</Response>"
-    )
-    return Response(content=twiml, media_type="application/xml")
-
-
-@router.post("/api/telephony/twilio/gather")
-async def twilio_gather_webhook(
-    request: Request,
-    call_id: UUID = Query(...),
-    db: Session = Depends(get_db),
-):
-    """Twilio speech-gather webhook: passes customer speech to the RAG AI engine and speaks the reply."""
-    call = db.get(Call, call_id)
-    if call is None:
-        return Response(
-            content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>',
-            media_type="application/xml",
-        )
-    ticket = db.get(Ticket, call.ticket_id)
-    form = await request.form()
-    speech_result = str(form.get("SpeechResult") or "").strip()
-
-    turn = rag_service.converse_turn(
-        db,
-        call=call,
-        ticket=ticket,
-        customer_text=speech_result or "Please help me with my ticket",
-    )
-    reply_xml = xml_escape(turn["reply_text"])
-    if turn["should_end_call"]:
-        twiml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            f'<Response><Say language="en-IN">{reply_xml}</Say><Hangup/></Response>'
-        )
-    else:
-        gather_url = f"/api/telephony/twilio/gather?call_id={call.id}"
-        twiml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            "<Response>"
-            f'<Gather input="speech" language="en-IN" speechTimeout="auto" action="{gather_url}" method="POST">'
-            f'<Say language="en-IN">{reply_xml}</Say>'
-            "</Gather>"
-            "</Response>"
-        )
-    return Response(content=twiml, media_type="application/xml")
-
-
-@router.websocket("/api/telephony/exotel")
-async def exotel_telephony_websocket(websocket: WebSocket):
-    """Version 2 Exotel AgentStream two-way audio WebSocket endpoint."""
-    await websocket.accept()
-    await websocket.send_json(
-        {
-            "event": "ready",
-            "protocol": "exotel-agentstream-v1",
-            "supported_sample_rates": [8000, 16000, 24000],
-        }
-    )
-    try:
-        while True:
-            raw = await websocket.receive_text()
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                await websocket.send_json({"event": "error", "detail": "Invalid JSON frame"})
-                continue
-
-            event_type = msg.get("event")
-            if event_type == "start":
-                await websocket.send_json(
-                    {
-                        "event": "started",
-                        "stream_sid": msg.get("stream_sid") or msg.get("streamSid"),
-                        "notice": "Namaste, I am SunoSewa's AI assistant. This call is recorded for quality and support.",
-                    }
-                )
-            elif event_type == "media":
-                await websocket.send_json(
-                    {
-                        "event": "ack",
-                        "sequence_number": msg.get("sequence_number"),
-                    }
-                )
-            elif event_type == "dtmf":
-                digit = msg.get("dtmf", {}).get("digit")
-                await websocket.send_json(
-                    {
-                        "event": "dtmf_received",
-                        "digit": digit,
-                    }
-                )
-            elif event_type == "stop":
-                await websocket.send_json({"event": "stopped"})
-                break
-    except WebSocketDisconnect:
-        pass

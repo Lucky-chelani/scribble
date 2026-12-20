@@ -9,6 +9,7 @@ from app.api.auth import router as auth_router
 from app.api.calls import router as calls_router
 from app.api.public import router as public_router
 from app.api.recordings import router as recordings_router
+from app.api.telephony import router as telephony_router
 from app.api.tickets import router as tickets_router
 from app.api.transcripts import router as transcripts_router
 from app.api.voice import router as voice_router
@@ -51,6 +52,7 @@ app.include_router(voice_router)
 app.include_router(transcripts_router)
 app.include_router(recordings_router)
 app.include_router(admin_router)
+app.include_router(telephony_router)
 
 
 @app.get("/health")

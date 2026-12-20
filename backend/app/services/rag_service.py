@@ -271,7 +271,7 @@ class RAGService:
         )
         return [{"speaker": s.speaker, "text": s.text} for s in segments]
 
-    def _call_free_llm_if_configured(
+    def _call_gemini_llm(
         self,
         *,
         ticket: Ticket,
@@ -280,6 +280,9 @@ class RAGService:
         history: list[dict[str, str]],
         customer_text: str,
     ) -> str | None:
+        if not settings.gemini_api_key:
+            return None
+
         rag_context = "\n".join(
             f"- [{c['title']}]: {c['content']}" for c in rag_chunks
         )
@@ -300,84 +303,32 @@ class RAGService:
             f"Backend Tool Results on This Turn:\n{tools_context}\n"
         )
 
-        # 0. Anthropic Claude (Primary model from PDF plan: Opus / Sonnet / Haiku)
-        if settings.anthropic_api_key:
-            messages = []
-            for turn in history[-8:]:
-                role = "user" if turn["speaker"] == "customer" else "assistant"
-                messages.append({"role": role, "content": turn["text"]})
-            messages.append({"role": "user", "content": customer_text})
-            try:
-                with httpx.Client(timeout=12.0) as client:
-                    resp = client.post(
-                        "https://api.anthropic.com/v1/messages",
-                        headers={
-                            "x-api-key": settings.anthropic_api_key,
-                            "anthropic-version": "2023-06-01",
-                            "content-type": "application/json",
-                        },
-                        json={
-                            "model": "claude-sonnet-4-5",
-                            "max_tokens": 160,
-                            "system": system_prompt,
-                            "messages": messages,
-                        },
-                    )
-                    if resp.status_code == 200:
-                        content_blocks = resp.json().get("content", [])
-                        if content_blocks:
-                            return content_blocks[0].get("text", "").strip()
-            except Exception:
-                pass
-
-        # 1. Groq Free Tier (llama-3.3-70b-versatile)
-        if settings.groq_api_key:
-            messages = [{"role": "system", "content": system_prompt}]
-            for turn in history[-8:]:
-                role = "user" if turn["speaker"] == "customer" else "assistant"
-                messages.append({"role": role, "content": turn["text"]})
-            messages.append({"role": "user", "content": customer_text})
-            try:
-                with httpx.Client(timeout=12.0) as client:
-                    resp = client.post(
-                        "https://api.groq.com/openai/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {settings.groq_api_key}"},
-                        json={
-                            "model": "llama-3.3-70b-versatile",
-                            "messages": messages,
-                            "temperature": 0.3,
-                            "max_tokens": 160,
-                        },
-                    )
-                    if resp.status_code == 200:
-                        return (
-                            resp.json()["choices"][0]["message"]["content"].strip()
-                        )
-            except Exception:
-                pass
-
-        # 2. Google Gemini Free Tier (gemini-2.5-flash)
-        if settings.gemini_api_key:
-            try:
-                convo_text = "\n".join(
-                    f"{t['speaker']}: {t['text']}" for t in history[-8:]
+        try:
+            convo_text = "\n".join(
+                f"{t['speaker']}: {t['text']}" for t in history[-8:]
+            )
+            prompt = (
+                f"{system_prompt}\n"
+                f"Conversation so far:\n{convo_text}\n"
+                f"customer: {customer_text}\n"
+                f"agent:"
+            )
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}",
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                    },
                 )
-                prompt = f"{system_prompt}\nConversation so far:\n{convo_text}\ncustomer: {customer_text}\nagent:"
-                with httpx.Client(timeout=12.0) as client:
-                    resp = client.post(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={settings.gemini_api_key}",
-                        json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                        },
-                    )
-                    if resp.status_code == 200:
-                        candidates = resp.json().get("candidates", [])
-                        if candidates:
-                            return (
-                                candidates[0]["content"]["parts"][0]["text"].strip()
-                            )
-            except Exception:
-                pass
+                if resp.status_code == 200:
+                    candidates = resp.json().get("candidates", [])
+                    if candidates:
+                        return (
+                            candidates[0]["content"]["parts"][0]["text"].strip()
+                        )
+        except Exception:
+            pass
 
         return None
 
@@ -593,8 +544,8 @@ class RAGService:
             except Exception:
                 pass
 
-        # 4. Generate natural spoken reply (LLM if key provided, otherwise Built-In RAG + Tool Responder)
-        llm_reply = self._call_free_llm_if_configured(
+        # 4. Generate natural spoken reply via Gemini (with deterministic RAG fallback when offline)
+        llm_reply = self._call_gemini_llm(
             ticket=ticket,
             rag_chunks=rag_chunks,
             tool_results=executed_tools,
