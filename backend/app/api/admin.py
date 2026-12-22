@@ -17,13 +17,16 @@ from app.models.recording import Recording
 from app.models.ticket import Ticket, TicketStatus
 from app.models.ticket_event import TicketEvent
 from app.models.tool_call import ToolCall
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.repositories.call_repository import CallRepository
 from app.repositories.ticket_repository import TicketRepository
 from app.schemas.admin import (
     AdminTicketDetailResponse,
     AdminTicketListResponse,
     AdminTicketUpdate,
+    AdminUserListItem,
+    AdminUserListResponse,
+    AdminUserRoleUpdate,
     AnalyticsOverviewResponse,
     KnowledgeChunkCreate,
     KnowledgeChunkResponse,
@@ -37,7 +40,7 @@ from app.schemas.admin import (
 from app.schemas.call import CallResponse
 from app.schemas.ticket import TicketResponse
 from app.services.rag_service import RAGService
-from app.services.telephony_service import TelephonyService
+from app.services.telephony_service import TelephonyDialError, TelephonyService
 
 router = APIRouter(prefix="/api/admin", tags=["Admin"])
 
@@ -334,13 +337,20 @@ def admin_create_outbound_call(
             detail="Outbound service calls can only be placed for open or in-progress tickets",
         )
 
-    call = telephony_service.auto_trigger_outbound_call(
-        db,
-        ticket=ticket,
-        phone_number=payload.customer_phone,
-        actor_id=current_user.id,
-        actor_type=current_user.role,
-    )
+    try:
+        call = telephony_service.auto_trigger_outbound_call(
+            db,
+            ticket=ticket,
+            phone_number=payload.customer_phone,
+            actor_id=current_user.id,
+            actor_type=current_user.role,
+            raise_on_dial_failure=True,
+        )
+    except TelephonyDialError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Twilio failed to place outbound call: {exc}",
+        )
     if call is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -470,3 +480,71 @@ def admin_create_order(
     db.commit()
     db.refresh(rec)
     return rec
+
+
+@router.get("/users", response_model=AdminUserListResponse)
+def admin_list_users(
+    role: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    filters = []
+    if role:
+        filters.append(User.role == role.strip().lower())
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        filters.append(or_(User.email.ilike(term), User.name.ilike(term)))
+
+    count_stmt = select(func.count()).select_from(User)
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+    total = db.scalar(count_stmt) or 0
+
+    stmt = select(User)
+    if filters:
+        stmt = stmt.where(*filters)
+    stmt = stmt.order_by(User.created_at.desc(), User.id.desc()).limit(limit).offset(offset)
+    items = list(db.scalars(stmt).all())
+
+    return {
+        "items": [AdminUserListItem.model_validate(u) for u in items],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.patch("/users/{user_id}/role", response_model=AdminUserListItem)
+def admin_update_user_role(
+    user_id: UUID,
+    payload: AdminUserRoleUpdate,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    if user.role == UserRole.ADMIN and payload.role != UserRole.ADMIN:
+        admin_count = (
+            db.scalar(
+                select(func.count()).select_from(User).where(User.role == UserRole.ADMIN)
+            )
+            or 0
+        )
+        if admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot demote the last remaining admin user",
+            )
+
+    user.role = payload.role
+    db.commit()
+    db.refresh(user)
+    return AdminUserListItem.model_validate(user)

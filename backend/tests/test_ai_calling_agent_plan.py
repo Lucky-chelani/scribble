@@ -366,7 +366,7 @@ def test_after_call_analysis_save_and_read(client, db_session):
 
 
 # =====================================================================
-# 3. ADMIN & TELEPHONY ROUTES (RBAC, Search, Audit History, Analytics, Exotel WS)
+# 3. ADMIN & TELEPHONY ROUTES (RBAC, Search, Audit History, Analytics, Twilio)
 # =====================================================================
 
 
@@ -637,3 +637,325 @@ def test_rag_knowledge_and_live_conversational_ai_flow(client, db_session):
     tw_r = client.post(f"/api/telephony/twilio/voice?call_id={call_id}")
     assert tw_r.status_code == 200
     assert "<Response>" in tw_r.text and "<Gather" in tw_r.text
+
+
+# =====================================================================
+# 4. REGRESSION TESTS FOR REPORTED BACKEND ISSUES
+# =====================================================================
+
+
+def test_word_order_does_not_create_fake_order_and_failed_payment_creates_no_order(
+    client, db_session, monkeypatch
+):
+    from app.core.config import settings
+    from app.models.order import OrderRecord
+    from app.services.rag_service import extract_order_id, extract_transaction_id
+
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+
+    # Pure unit checks on ID extraction
+    assert extract_order_id("My order did not arrive") is None
+    assert extract_order_id("Please check my ordered item") is None
+    assert extract_transaction_id("My transaction failed") is None
+    assert extract_order_id("O R D 5 5 4 4") == "ORD-5544"
+    assert extract_transaction_id("T X N 1 0 0 1") == "TXN-1001"
+    assert extract_transaction_id("txn dash 1 2 3 4") == "TXN-1234"
+    assert extract_order_id("order number 9 0 0 1") == "ORD-9001"
+    assert extract_transaction_id("TXN १००१") == "TXN-1001"
+
+    t_resp = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": "My order did not arrive yet.",
+            "category": "order",
+            "guest_name": "Rohan Das",
+            "auto_call": False,
+        },
+    ).json()
+    link_key = t_resp["link_key"]
+    call_id = client.post(
+        f"/api/public/tickets/{t_resp['ticket_number']}/calls",
+        headers={"X-Ticket-Key": link_key},
+    ).json()["id"]
+
+    # Plain sentence containing the word "order" must NOT run get_order_status or create ORD-ER
+    turn_plain = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "My order did not arrive"},
+    )
+    assert turn_plain.status_code == 200, turn_plain.text
+    assert turn_plain.json()["tools_executed"] == []
+    assert db_session.scalars(select(OrderRecord)).all() == []
+
+    # Failed payment TXN-FAIL1 must NOT create any confirmed OrderRecord (no ORD-AIL1)
+    turn_fail = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "My transaction ID is TXN-FAIL1"},
+    )
+    assert turn_fail.status_code == 200, turn_fail.text
+    t_fail_body = turn_fail.json()
+    assert [t["tool_name"] for t in t_fail_body["tools_executed"]] == ["check_payment"]
+    assert t_fail_body["tools_executed"][0]["result"]["status"] == "failed"
+    assert t_fail_body["tools_executed"][0]["result"]["order_id"] is None
+    assert db_session.scalars(select(OrderRecord)).all() == []
+    assert "no order was created" in t_fail_body["reply_text"].lower()
+
+    # Even calling get_order_status directly for TXN-FAIL1 must NOT create a confirmed order
+    sess = client.post(
+        f"/api/calls/{call_id}/session",
+        json={"link_key": link_key, "consent": True},
+    ).json()
+    direct_ord = client.post(
+        f"/api/calls/{call_id}/tools",
+        headers=bearer(sess["session_token"]),
+        json={"tool_name": "get_order_status", "inputs": {"transaction_id": "TXN-FAIL1"}},
+    )
+    assert direct_ord.status_code == 200, direct_ord.text
+    assert direct_ord.json()["result"]["order_state"] == "not_created"
+    assert direct_ord.json()["result"]["order_id"] is None
+    assert db_session.scalars(select(OrderRecord)).all() == []
+
+
+def test_spoken_spaced_ids_hindi_answers_no_handling_and_localized_greeting(
+    client, db_session, monkeypatch
+):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+
+    t_resp = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": "मेरा पैसा कट गया लेकिन ऑर्डर नहीं बना",
+            "category": "payment",
+            "guest_name": "प्रिया",
+            "auto_call": False,
+        },
+    ).json()
+    link_key = t_resp["link_key"]
+    call_id = client.post(
+        f"/api/public/tickets/{t_resp['ticket_number']}/calls",
+        headers={"X-Ticket-Key": link_key},
+    ).json()["id"]
+
+    # 1. Hindi greeting when language='hi-IN'
+    t_greet = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "__start__", "language": "hi-IN"},
+    )
+    assert t_greet.status_code == 200, t_greet.text
+    assert "नमस्ते प्रिया" in t_greet.json()["reply_text"]
+
+    # 2. Spaced spoken ID ("T X N 1 0 0 1") is understood
+    t_id = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "मेरा आईडी है T X N 1 0 0 1", "language": "hi-IN"},
+    )
+    assert t_id.status_code == 200, t_id.text
+    assert "TXN-1001" in t_id.json()["reply_text"]
+    assert "ORD-1001" in t_id.json()["reply_text"]
+
+    # 3. Saying "नहीं" (no) keeps the ticket open instead of resolving it
+    t_no = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "नहीं, अभी हल नहीं हुआ", "language": "hi-IN"},
+    )
+    assert t_no.status_code == 200, t_no.text
+    assert t_no.json()["ticket_status"] == "open"
+    assert t_no.json()["should_end_call"] is False
+    assert "खुला रखा" in t_no.json()["reply_text"]
+
+    # 4. Also test English "no, not resolved" doesn't resolve after another check
+    client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "TXN-1001", "language": "en"},
+    )
+    t_no_en = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "no, not resolved yet", "language": "en"},
+    )
+    assert t_no_en.status_code == 200, t_no_en.text
+    assert t_no_en.json()["ticket_status"] == "open"
+    assert t_no_en.json()["should_end_call"] is False
+    assert "open" in t_no_en.json()["reply_text"].lower()
+
+    # 5. Re-check then confirm with Hindi "हाँ" -> resolves ticket and ends call!
+    client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "TXN-1001", "language": "hi-IN"},
+    )
+    t_yes_hi = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "हाँ", "language": "hi-IN"},
+    )
+    assert t_yes_hi.status_code == 200, t_yes_hi.text
+    assert t_yes_hi.json()["ticket_status"] == "resolved"
+    assert t_yes_hi.json()["call_status"] == "completed"
+    assert t_yes_hi.json()["should_end_call"] is True
+
+
+def test_guest_can_start_and_end_call(client):
+    t_resp = client.post(
+        "/api/public/tickets",
+        json={"original_query": QUERY, "auto_call": False},
+    ).json()
+    link_key = t_resp["link_key"]
+    call_id = client.post(
+        f"/api/public/tickets/{t_resp['ticket_number']}/calls",
+        headers={"X-Ticket-Key": link_key},
+    ).json()["id"]
+
+    # Wrong key cannot start or end the call
+    assert (
+        client.post(
+            f"/api/calls/{call_id}/start", headers={"X-Ticket-Key": "wrong"}
+        ).status_code
+        == 404
+    )
+
+    # Guest starts and ends call via X-Ticket-Key
+    r_start = client.post(
+        f"/api/calls/{call_id}/start", headers={"X-Ticket-Key": link_key}
+    )
+    assert r_start.status_code == 200, r_start.text
+    assert r_start.json()["status"] == "in_progress"
+
+    r_end = client.post(
+        f"/api/calls/{call_id}/end", headers={"X-Ticket-Key": link_key}
+    )
+    assert r_end.status_code == 200, r_end.text
+    assert r_end.json()["status"] == "completed"
+    assert r_end.json()["ended_at"] is not None
+
+    # Guest can also end a call using voice_session token
+    call2 = client.post(
+        f"/api/public/tickets/{t_resp['ticket_number']}/calls",
+        headers={"X-Ticket-Key": link_key},
+    ).json()["id"]
+    sess = client.post(
+        f"/api/calls/{call2}/session",
+        json={"link_key": link_key, "consent": True},
+    ).json()
+    assert (
+        client.post(
+            f"/api/calls/{call2}/start", headers=bearer(sess["session_token"])
+        ).status_code
+        == 200
+    )
+    r_end2 = client.post(
+        f"/api/calls/{call2}/end", headers=bearer(sess["session_token"])
+    )
+    assert r_end2.status_code == 200
+    assert r_end2.json()["status"] == "completed"
+
+
+def test_user_can_remove_saved_phone_number(client, db_session):
+    _, headers = make_user(client, db_session, "phone_clear@example.com")
+
+    # Save phone
+    r1 = client.patch("/api/auth/me", headers=headers, json={"phone": "+919876543210"})
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["phone"] == "+919876543210"
+
+    # Invalid short phone still rejected
+    r_bad = client.patch("/api/auth/me", headers=headers, json={"phone": "123"})
+    assert r_bad.status_code == 422
+
+    # Remove phone using null
+    r2 = client.patch("/api/auth/me", headers=headers, json={"phone": None})
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["phone"] is None
+
+    # Save again, then remove using empty string ""
+    assert (
+        client.patch(
+            "/api/auth/me", headers=headers, json={"phone": "+919811122233"}
+        ).json()["phone"]
+        == "+919811122233"
+    )
+    r3 = client.patch("/api/auth/me", headers=headers, json={"phone": ""})
+    assert r3.status_code == 200, r3.text
+    assert r3.json()["phone"] is None
+
+
+def test_public_status_endpoint_and_twilio_unknown_call_isolation(client, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "gemini_api_key", "dummy-key-never-exposed")
+    monkeypatch.setattr(settings, "twilio_phone_number", None)
+
+    st = client.get("/api/public/status")
+    assert st.status_code == 200, st.text
+    body = st.json()
+    assert body["gemini_configured"] is True
+    assert body["twilio_configured"] is False
+    assert body["twilio_has_phone_number"] is False
+    assert "dummy-key-never-exposed" not in st.text
+
+    # Alias /health/details returns the same structure
+    hd = client.get("/health/details")
+    assert hd.status_code == 200
+    assert hd.json()["gemini_configured"] is True
+
+    # Unknown call_id on Twilio webhook must NOT attach to another user's ticket
+    client.post(
+        "/api/public/tickets",
+        json={"original_query": "Private secret ticket query", "auto_call": False},
+    )
+    tw = client.post(f"/api/telephony/twilio/voice?call_id={uuid4()}")
+    assert tw.status_code == 200
+    assert "Call not found" in tw.text
+    assert "Private secret" not in tw.text
+    assert "<Hangup/>" in tw.text
+
+
+def test_admin_role_management_and_bootstrap_admin(client, db_session, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "initial_admin_email", "boss@sunosewa.in")
+
+    # Bootstrap admin signup automatically gets role='admin'
+    r_boss = client.post(
+        SIGNUP, json={"email": "boss@sunosewa.in", "password": PASSWORD}
+    )
+    assert r_boss.status_code == 201
+    boss_id = r_boss.json()["user_id"]
+    boss_login = client.post(
+        LOGIN, json={"email": "boss@sunosewa.in", "password": PASSWORD}
+    ).json()
+    boss_headers = bearer(boss_login["access_token"])
+    assert client.get("/api/auth/me", headers=boss_headers).json()["role"] == "admin"
+
+    # Regular customer signs up
+    staff_id, staff_headers = make_user(client, db_session, "newstaff@sunosewa.in")
+    assert client.get("/api/admin/users", headers=staff_headers).status_code == 403
+
+    # Admin lists users and promotes newstaff to 'agent'
+    users_r = client.get("/api/admin/users", headers=boss_headers)
+    assert users_r.status_code == 200
+    assert users_r.json()["total"] == 2
+
+    promote_r = client.patch(
+        f"/api/admin/users/{staff_id}/role",
+        headers=boss_headers,
+        json={"role": "agent"},
+    )
+    assert promote_r.status_code == 200
+    assert promote_r.json()["role"] == "agent"
+
+    # Last remaining admin cannot be demoted
+    demote_r = client.patch(
+        f"/api/admin/users/{boss_id}/role",
+        headers=boss_headers,
+        json={"role": "customer"},
+    )
+    assert demote_r.status_code == 409

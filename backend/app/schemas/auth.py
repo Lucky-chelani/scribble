@@ -1,6 +1,7 @@
+import re
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class SignupRequest(BaseModel):
@@ -14,7 +15,20 @@ class UserProfileUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, max_length=255)
-    phone: str | None = Field(default=None, min_length=7, max_length=30)
+    phone: str | None = Field(default=None, max_length=30)
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if cleaned == "":
+            return None
+        digits = re.sub(r"\D", "", cleaned)
+        if len(digits) < 7:
+            raise ValueError("Phone number must contain at least 7 digits (or send null/empty string to remove it)")
+        return cleaned
 
 
 class SignupResponse(BaseModel):

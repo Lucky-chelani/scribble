@@ -271,3 +271,28 @@ def public_rag_search(
     """Searches the RAG knowledge base and returns the top-K relevant support SOP chunks."""
     items = rag_service.retrieve(db, q, category=category, top_k=top_k)
     return {"query": q, "items": items}
+
+
+def build_service_status() -> dict:
+    """Safe, read-only configuration status without exposing any secret values."""
+    return {
+        "status": "ok",
+        "gemini_configured": bool(settings.gemini_api_key),
+        "gemini_model": settings.gemini_model,
+        "twilio_configured": telephony_service.is_twilio_configured(),
+        "twilio_has_account_sid": bool(settings.twilio_account_sid),
+        "twilio_has_auth_token": bool(settings.twilio_auth_token),
+        "twilio_has_phone_number": bool(settings.twilio_phone_number),
+        "storage_configured": bool(
+            settings.s3_bucket
+            and settings.s3_access_key_id
+            and settings.s3_secret_access_key
+        ),
+        "bootstrap_admin_configured": bool(settings.initial_admin_email),
+    }
+
+
+@router.get("/status")
+def public_service_status():
+    """Read-only check for whether Gemini, Twilio, and S3 storage are configured on the server."""
+    return build_service_status()

@@ -98,10 +98,12 @@ def update_me(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.name is not None:
-        current_user.name = payload.name.strip() or None
-    if payload.phone is not None:
-        current_user.phone = payload.phone.strip() or None
+    if "name" in payload.model_fields_set:
+        current_user.name = (
+            payload.name.strip() or None if payload.name is not None else None
+        )
+    if "phone" in payload.model_fields_set:
+        current_user.phone = payload.phone
     db.commit()
     db.refresh(current_user)
     return UserResponse.model_validate(current_user)

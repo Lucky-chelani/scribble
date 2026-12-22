@@ -10,13 +10,21 @@ from app.database.session import get_db
 from app.models.call import Call
 from app.models.ticket import Ticket
 from app.schemas.call import CallResponse
-from app.services.rag_service import RAGService
+from app.services.rag_service import RAGService, _detect_reply_mode
 from app.services.telephony_service import TelephonyService
 
 router = APIRouter(prefix="/api/telephony/twilio", tags=["Telephony (Twilio)"])
 
 telephony_service = TelephonyService()
 rag_service = RAGService()
+
+
+def _resolve_twilio_language(requested_lang: str | None, *texts: str) -> tuple[str, str]:
+    """Returns (api_language_code, twiml_say_language)."""
+    mode = _detect_reply_mode(requested_lang, *texts)
+    if mode == "hi":
+        return "hi-IN", "hi-IN"
+    return "en-IN", "en-IN"
 
 
 async def _parse_twilio_payload(request: Request) -> dict[str, str]:
@@ -44,9 +52,10 @@ async def _parse_twilio_payload(request: Request) -> dict[str, str]:
 @router.post("/voice")
 async def twilio_voice_webhook(
     call_id: UUID = Query(...),
+    language: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    """Twilio TwiML webhook: speaks the Gemini AI opening greeting and gathers speech from the customer."""
+    """Twilio TwiML webhook: strictly uses call_id (never falls back to another ticket)."""
     call = db.get(Call, call_id)
     if call is None:
         return Response(
@@ -54,16 +63,26 @@ async def twilio_voice_webhook(
             media_type="application/xml",
         )
     ticket = db.get(Ticket, call.ticket_id)
+    if ticket is None:
+        return Response(
+            content='<?xml version="1.0" encoding="UTF-8"?><Response><Say>Ticket not found.</Say><Hangup/></Response>',
+            media_type="application/xml",
+        )
+    api_lang, twiml_lang = _resolve_twilio_language(language, ticket.original_query)
     turn = rag_service.converse_turn(
-        db, call=call, ticket=ticket, customer_text="__start__"
+        db,
+        call=call,
+        ticket=ticket,
+        customer_text="__start__",
+        language=api_lang,
     )
     reply_xml = xml_escape(turn["reply_text"])
-    gather_url = f"/api/telephony/twilio/gather?call_id={call.id}"
+    gather_url = f"/api/telephony/twilio/gather?call_id={call.id}&amp;language={twiml_lang}"
     twiml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response>"
-        f'<Gather input="speech" language="en-IN" speechTimeout="auto" action="{gather_url}" method="POST">'
-        f'<Say language="en-IN">{reply_xml}</Say>'
+        f'<Gather input="speech" language="{twiml_lang}" speechTimeout="auto" action="{gather_url}" method="POST">'
+        f'<Say language="{twiml_lang}">{reply_xml}</Say>'
         "</Gather>"
         "</Response>"
     )
@@ -74,9 +93,10 @@ async def twilio_voice_webhook(
 async def twilio_gather_webhook(
     request: Request,
     call_id: UUID = Query(...),
+    language: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    """Twilio speech-gather webhook: passes customer speech to the Gemini + RAG engine and speaks the reply."""
+    """Twilio speech-gather webhook: passes customer speech to Gemini + RAG and speaks the reply."""
     call = db.get(Call, call_id)
     if call is None:
         return Response(
@@ -84,28 +104,37 @@ async def twilio_gather_webhook(
             media_type="application/xml",
         )
     ticket = db.get(Ticket, call.ticket_id)
+    if ticket is None:
+        return Response(
+            content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>',
+            media_type="application/xml",
+        )
     payload = await _parse_twilio_payload(request)
     speech_result = str(payload.get("SpeechResult") or "").strip()
+    api_lang, twiml_lang = _resolve_twilio_language(
+        language, speech_result, ticket.original_query
+    )
 
     turn = rag_service.converse_turn(
         db,
         call=call,
         ticket=ticket,
         customer_text=speech_result or "Please help me with my ticket",
+        language=api_lang,
     )
     reply_xml = xml_escape(turn["reply_text"])
     if turn["should_end_call"]:
         twiml = (
             '<?xml version="1.0" encoding="UTF-8"?>'
-            f'<Response><Say language="en-IN">{reply_xml}</Say><Hangup/></Response>'
+            f'<Response><Say language="{twiml_lang}">{reply_xml}</Say><Hangup/></Response>'
         )
     else:
-        gather_url = f"/api/telephony/twilio/gather?call_id={call.id}"
+        gather_url = f"/api/telephony/twilio/gather?call_id={call.id}&amp;language={twiml_lang}"
         twiml = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             "<Response>"
-            f'<Gather input="speech" language="en-IN" speechTimeout="auto" action="{gather_url}" method="POST">'
-            f'<Say language="en-IN">{reply_xml}</Say>'
+            f'<Gather input="speech" language="{twiml_lang}" speechTimeout="auto" action="{gather_url}" method="POST">'
+            f'<Say language="{twiml_lang}">{reply_xml}</Say>'
             "</Gather>"
             "</Response>"
         )

@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.core.security import redact_sensitive_text
 from app.models.call import Call, CallStatus, ConversationStep
 from app.models.knowledge import KnowledgeChunk
-from app.models.ticket import Ticket, TicketStatus
+from app.models.ticket import Ticket
 from app.models.transcript import Transcript, TranscriptSegment
 from app.schemas.voice import CallAnalysisCreate
 from app.services.voice_service import STARTER_INSTRUCTIONS, VoiceService
@@ -76,21 +76,266 @@ DEFAULT_KNOWLEDGE_CHUNKS = [
     },
 ]
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
-_TXN_RE = re.compile(r"\b(TXN[-_]?[A-Z0-9]{2,16})\b", re.IGNORECASE)
-_ORD_RE = re.compile(r"\b(ORD[-_]?[A-Z0-9]{2,16})\b", re.IGNORECASE)
-_HUMAN_RE = re.compile(
-    r"\b(human|person|real agent|supervisor|manager|representative|insaan|kisi se baat|escalate)\b",
-    re.IGNORECASE,
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+_WORD_RE = re.compile(r"[a-z0-9\u0900-\u097f]+")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+
+# Spoken & standard ID extractors — strictly require at least one digit so plain words like "order" never match!
+_TXN_PATTERNS = [
+    # Standard & dash-spoken: TXN-1001, TXN1001, TXN_FAIL1, "txn dash 1 2 3 4", "txn 1 0 0 1"
+    re.compile(
+        r"(?<![A-Za-z0-9])TXN(?:[\s.\-_]+(?:dash|hyphen)[\s.\-_]+|[-_ ]?)((?:[A-Za-z0-9]*\d[A-Za-z0-9]*)(?:[\s\-_]+\d+)*)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    # Spaced spoken: "T X N 1 0 0 1", "T X N dash 1 0 0 1", "T.X.N. 1 0 0 1" (requires separator between letters)
+    re.compile(
+        r"(?<![A-Za-z0-9])T[\s.\-_]+X[\s.\-_]+N(?:[\s.\-_]+(?:dash|hyphen))?[\s.\-_]*((?:[A-Za-z0-9][\s\-_]?){0,14}\d(?:[\s\-_]?[A-Za-z0-9]){0,14})(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    # "transaction id 1001" / "transaction number 1 0 0 1"
+    re.compile(
+        r"(?:transaction|टी\s*एक्स\s*एन)(?:\s+(?:id|no|number|नंबर|आईडी))?[\s:\-]+((?:[A-Za-z0-9][\s\-_]?)*\d(?:[\s\-_]?[A-Za-z0-9])*)",
+        re.IGNORECASE,
+    ),
+]
+
+_ORD_PATTERNS = [
+    # Standard & dash-spoken: ORD-1001, ORD1001, ORD_5544, "ord dash 5 5 4 4", "ord 5 5 4 4"
+    re.compile(
+        r"(?<![A-Za-z0-9])ORD(?:[\s.\-_]+(?:dash|hyphen)[\s.\-_]+|[-_ ]?)((?:[A-Za-z0-9]*\d[A-Za-z0-9]*)(?:[\s\-_]+\d+)*)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    # Spaced spoken: "O R D 1 0 0 1", "O R D dash 5 5 4 4", "O.R.D 1001" (requires separator between letters)
+    re.compile(
+        r"(?<![A-Za-z0-9])O[\s.\-_]+R[\s.\-_]+D(?:[\s.\-_]+(?:dash|hyphen))?[\s.\-_]*((?:[A-Za-z0-9][\s\-_]?){0,14}\d(?:[\s\-_]?[A-Za-z0-9]){0,14})(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    # "order id 1001" / "order number 5 5 4 4" / "ऑर्डर नंबर 1001"
+    re.compile(
+        r"(?:order|ऑर्डर)(?:\s+(?:id|no|number|नंबर|आईडी))?[\s:\-]+((?:[A-Za-z0-9][\s\-_]?)*\d(?:[\s\-_]?[A-Za-z0-9])*)",
+        re.IGNORECASE,
+    ),
+]
+
+_BOUNDARY_L = r"(?:^|[\s,.;:!?।\"'()\-—])"
+_BOUNDARY_R = r"(?:$|[\s,.;:!?।\"'()\-—])"
+
+
+def _normalize_digits(text: str) -> str:
+    return text.translate(_DEVANAGARI_DIGITS)
+
+
+def _clean_id_suffix(raw_suffix: str) -> str:
+    # Remove spaces, dots, hyphens, underscores between spoken digits/letters
+    cleaned = re.sub(r"[\s.\-_]+", "", raw_suffix).upper()
+    return cleaned
+
+
+def extract_transaction_id(text: str) -> str | None:
+    normalized = _normalize_digits(text or "")
+    for pat in _TXN_PATTERNS:
+        m = pat.search(normalized)
+        if m:
+            suffix = _clean_id_suffix(m.group(1))
+            if suffix.startswith("TXN"):
+                suffix = suffix[3:]
+            # Ensure suffix has at least one digit and isn't trailing junk words
+            if re.search(r"\d", suffix):
+                return f"TXN-{suffix}"
+    return None
+
+
+def extract_order_id(text: str) -> str | None:
+    normalized = _normalize_digits(text or "")
+    # If the text clearly specifies a TXN ID right next to "order" check patterns carefully
+    for pat in _ORD_PATTERNS:
+        m = pat.search(normalized)
+        if m:
+            suffix = _clean_id_suffix(m.group(1))
+            if suffix.startswith("ORD"):
+                suffix = suffix[3:]
+            if re.search(r"\d", suffix):
+                return f"ORD-{suffix}"
+    return None
+
+
+def _contains_any_phrase(text: str, phrases: tuple[str, ...]) -> bool:
+    if not text:
+        return False
+    low = text.lower().strip()
+    for phrase in phrases:
+        pattern = _BOUNDARY_L + re.escape(phrase.lower()) + _BOUNDARY_R
+        if re.search(pattern, low):
+            return True
+    return False
+
+
+_HUMAN_PHRASES = (
+    "human",
+    "person",
+    "real agent",
+    "live agent",
+    "supervisor",
+    "manager",
+    "representative",
+    "customer care",
+    "insaan",
+    "kisi se baat",
+    "agent se baat",
+    "escalate",
+    "इंसान",
+    "किसी से बात",
+    "एजेंट",
+    "मैनेजर",
+    "सुपरवाइजर",
+    "ह्यूमन",
+    "कस्टमर केयर",
 )
-_CONFIRM_RE = re.compile(
-    r"\b(yes|yeah|yep|yup|correct|confirmed|resolved|thank you|thanks|haan|hanji|theek hai|done|great|helpful)\b",
-    re.IGNORECASE,
+
+_NEGATIVE_PHRASES = (
+    "no",
+    "nope",
+    "nah",
+    "not yet",
+    "not resolved",
+    "not working",
+    "not fixed",
+    "not solved",
+    "didn't work",
+    "did not work",
+    "still pending",
+    "still not",
+    "still missing",
+    "still broken",
+    "wrong",
+    "incorrect",
+    "don't",
+    "do not",
+    "don't close",
+    "do not resolve",
+    "nahi",
+    "nahin",
+    "nahi hua",
+    "nahi hui",
+    "na",
+    "mat karo",
+    "abhi nahi",
+    "galat",
+    "नहीं",
+    "नही",
+    "ना",
+    "मत करो",
+    "नहीं हुआ",
+    "नहीं हुई",
+    "अभी नहीं",
+    "गलत",
+    "हल नहीं हुआ",
+    "हल नहीं हुई",
+    "अभी भी",
 )
-_HINGLISH_RE = re.compile(
-    r"\b(mera|meri|paisa|paise|kat|gaya|nahi|hua|kab|milega|order|haan|ji|kya|karo|bhai|please check)\b",
-    re.IGNORECASE,
+
+_AFFIRMATIVE_PHRASES = (
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "correct",
+    "confirmed",
+    "resolved",
+    "thank you",
+    "thanks",
+    "ok",
+    "okay",
+    "sure",
+    "haan",
+    "han",
+    "hanji",
+    "haan ji",
+    "ha ji",
+    "theek hai",
+    "thik hai",
+    "sahi hai",
+    "kar do",
+    "done",
+    "great",
+    "helpful",
+    "perfect",
+    "हाँ",
+    "हां",
+    "हा",
+    "जी",
+    "जी हाँ",
+    "जी हां",
+    "हाँ जी",
+    "हां जी",
+    "हांजी",
+    "हाजी",
+    "जी बिल्कुल",
+    "बिल्कुल",
+    "ठीक है",
+    "सही है",
+    "हो गया",
+    "धन्यवाद",
+    "शुक्रिया",
+    "कर दो",
+    "हाँ कर दो",
 )
+
+_HINGLISH_PHRASES = (
+    "mera",
+    "meri",
+    "paisa",
+    "paise",
+    "kat",
+    "gaya",
+    "nahi",
+    "nahin",
+    "hua",
+    "kab",
+    "milega",
+    "haan",
+    "hanji",
+    "ji",
+    "kya",
+    "karo",
+    "bhai",
+    "kripya",
+    "batayein",
+    "theek",
+    "thik",
+    "shukriya",
+    "dhanyavaad",
+    "samasya",
+    "madad",
+)
+
+
+def _is_human_request(text: str) -> bool:
+    return _contains_any_phrase(text, _HUMAN_PHRASES)
+
+
+def _is_negative(text: str) -> bool:
+    return _contains_any_phrase(text, _NEGATIVE_PHRASES)
+
+
+def _is_affirmative(text: str) -> bool:
+    return _contains_any_phrase(text, _AFFIRMATIVE_PHRASES)
+
+
+def _detect_reply_mode(language: str | None, *texts: str) -> str:
+    """Returns 'hi' (Devanagari Hindi), 'hinglish', or 'en' (English)."""
+    lang = (language or "").strip().lower()
+    if lang.startswith("hi"):
+        return "hi"
+    if lang == "hinglish":
+        return "hinglish"
+
+    combined = " ".join(t for t in texts if t)
+    if _DEVANAGARI_RE.search(combined):
+        return "hi"
+    if _contains_any_phrase(combined, _HINGLISH_PHRASES):
+        return "hinglish"
+    return "en"
 
 
 def _tokenize(text: str) -> list[str]:
@@ -98,7 +343,7 @@ def _tokenize(text: str) -> list[str]:
 
 
 class RAGService:
-    """Zero-cost Hybrid TF-IDF/BM25 RAG retriever + Live Context & Tool-Calling Voice AI Engine."""
+    """Hybrid TF-IDF/BM25 RAG retriever + Live Context & Tool-Calling Gemini Voice AI Engine."""
 
     def __init__(self):
         self.voice_service = VoiceService()
@@ -279,6 +524,7 @@ class RAGService:
         tool_results: list[dict[str, Any]],
         history: list[dict[str, str]],
         customer_text: str,
+        reply_mode: str = "en",
     ) -> str | None:
         if not settings.gemini_api_key:
             return None
@@ -291,8 +537,16 @@ class RAGService:
             if tool_results
             else "No new tool executed on this turn."
         )
+        lang_hint = (
+            "Respond in natural Hindi (Devanagari script)."
+            if reply_mode == "hi"
+            else "Respond in natural Hinglish (Hindi written in English script)."
+            if reply_mode == "hinglish"
+            else "Respond in clear, natural English."
+        )
         system_prompt = (
-            f"{STARTER_INSTRUCTIONS}\n\n"
+            f"{STARTER_INSTRUCTIONS}\n"
+            f"Language instruction: {lang_hint}\n\n"
             f"Ticket Context:\n"
             f"- Ticket Number: {ticket.ticket_number}\n"
             f"- Customer Name: {ticket.guest_name or 'Customer'}\n"
@@ -332,6 +586,26 @@ class RAGService:
 
         return None
 
+    def _build_greeting(self, cust_name: str, ticket: Ticket, reply_mode: str) -> str:
+        query_preview = ticket.original_query[:90]
+        if reply_mode == "hi":
+            return (
+                f"नमस्ते {cust_name}! मैं सुनोसेवा की AI सपोर्ट असिस्टेंट हूँ, और यह कॉल गुणवत्ता और सहायता के लिए रिकॉर्ड की जा रही है। "
+                f"मेरे पास आपका टिकट {ticket.ticket_number} है: '{query_preview}'। "
+                f"कृपया अपना ट्रांज़ैक्शन आईडी, जैसे TXN-1001, या ऑर्डर आईडी बताएं ताकि मैं तुरंत जांच कर सकूँ।"
+            )
+        if reply_mode == "hinglish":
+            return (
+                f"Namaste {cust_name}! Main SunoSewa ki AI support assistant hoon, aur yeh call quality aur support ke liye record ki ja rahi hai. "
+                f"Mere paas aapka ticket {ticket.ticket_number} hai: '{query_preview}'. "
+                f"Kripya apna Transaction ID, jaise TXN-1001, ya Order ID batayein taaki main abhi check kar sakoon."
+            )
+        return (
+            f"Hello {cust_name}! I am SunoSewa's AI support assistant, and this call is recorded for quality and support. "
+            f"I have your ticket {ticket.ticket_number} about '{query_preview}'. "
+            f"Could you please share your Transaction ID, such as TXN-1001, so I can check your payment and order status right away?"
+        )
+
     def converse_turn(
         self,
         db: Session,
@@ -358,6 +632,7 @@ class RAGService:
         )
 
         if is_opening:
+            reply_mode = _detect_reply_mode(language, ticket.original_query)
             # Run get_customer tool automatically on opening turn
             try:
                 t_log = self.voice_service.execute_tool(
@@ -374,11 +649,7 @@ class RAGService:
             except Exception:
                 cust_name = ticket.guest_name or "there"
 
-            greeting = (
-                f"Namaste {cust_name}! I am SunoSewa's AI support assistant, and this call is recorded for quality and support. "
-                f"I have your ticket {ticket.ticket_number} about '{ticket.original_query[:90]}'. "
-                f"Could you please share your Transaction ID, such as TXN-1001, so I can check your payment and order status right away?"
-            )
+            greeting = self._build_greeting(cust_name, ticket, reply_mode)
             self._append_transcript_turn(db, call.id, "agent", greeting, language)
             return {
                 "reply_text": greeting,
@@ -393,6 +664,8 @@ class RAGService:
                 "should_end_call": False,
             }
 
+        reply_mode = _detect_reply_mode(language, raw_input)
+
         # Record customer utterance in transcript (with sensitive card/OTP redaction)
         self._append_transcript_turn(db, call.id, "customer", raw_input, language)
         history = self._get_conversation_history(db, call.id)
@@ -400,10 +673,21 @@ class RAGService:
         # Check if customer tried to share sensitive card/OTP/PIN
         redacted_input = redact_sensitive_text(raw_input)
         if "[REDACTED" in redacted_input:
-            reply = (
-                "Please stop and do not share your card number, PIN, CVV, or OTP—I never need those details. "
-                "Please share only your Transaction ID, like TXN-1001, or your Order ID."
-            )
+            if reply_mode == "hi":
+                reply = (
+                    "कृपया रुकें और अपना कार्ड नंबर, पिन, CVV या OTP साझा न करें—मुझे इनकी आवश्यकता नहीं है। "
+                    "कृपया केवल अपना ट्रांज़ैक्शन आईडी, जैसे TXN-1001, या ऑर्डर आईडी बताएं।"
+                )
+            elif reply_mode == "hinglish":
+                reply = (
+                    "Kripya ruk jayein aur apna card number, PIN, CVV ya OTP share na karein—mujhe inki zaroorat nahi hai. "
+                    "Sirf apna Transaction ID, jaise TXN-1001, ya Order ID batayein."
+                )
+            else:
+                reply = (
+                    "Please stop and do not share your card number, PIN, CVV, or OTP—I never need those details. "
+                    "Please share only your Transaction ID, like TXN-1001, or your Order ID."
+                )
             self._append_transcript_turn(db, call.id, "agent", reply, language)
             return {
                 "reply_text": reply,
@@ -420,7 +704,8 @@ class RAGService:
 
         # 1. Check if customer asks for a human / escalation
         should_end = False
-        if _HUMAN_RE.search(raw_input):
+        user_declined = False
+        if _is_human_request(raw_input):
             t_log = self.voice_service.execute_tool(
                 db,
                 call,
@@ -450,14 +735,12 @@ class RAGService:
             )
             should_end = True
 
-        # 2. Check if customer provided a Transaction ID or Order ID
-        txn_match = _TXN_RE.search(raw_input)
-        ord_match = _ORD_RE.search(raw_input)
-        if not should_end and (txn_match or ord_match):
-            if txn_match:
-                txn_id = txn_match.group(1).upper().replace("_", "-")
-                if not txn_id.startswith("TXN-"):
-                    txn_id = "TXN-" + txn_id[3:]
+        # 2. Extract real spoken or typed Transaction ID / Order ID (strictly requires at least one digit)
+        txn_id = None if should_end else extract_transaction_id(raw_input)
+        ord_id = None if should_end else extract_order_id(raw_input)
+
+        if not should_end and (txn_id or ord_id):
+            if txn_id:
                 try:
                     t_pay = self.voice_service.execute_tool(
                         db,
@@ -469,24 +752,23 @@ class RAGService:
                     executed_tools.append(
                         {"tool_name": t_pay.tool_name, "result": t_pay.result}
                     )
-                    t_ord = self.voice_service.execute_tool(
-                        db,
-                        call,
-                        ticket,
-                        "get_order_status",
-                        {"transaction_id": txn_id},
-                    )
-                    executed_tools.append(
-                        {"tool_name": t_ord.tool_name, "result": t_ord.result}
-                    )
+                    # CRITICAL: Only check/sync order status when payment actually succeeded ('paid')!
+                    if t_pay.result.get("status") == "paid":
+                        t_ord = self.voice_service.execute_tool(
+                            db,
+                            call,
+                            ticket,
+                            "get_order_status",
+                            {"transaction_id": txn_id},
+                        )
+                        executed_tools.append(
+                            {"tool_name": t_ord.tool_name, "result": t_ord.result}
+                        )
                 except Exception as exc:
                     executed_tools.append(
                         {"tool_name": "check_payment", "result": {"error": str(exc)}}
                     )
-            elif ord_match:
-                ord_id = ord_match.group(1).upper().replace("_", "-")
-                if not ord_id.startswith("ORD-"):
-                    ord_id = "ORD-" + ord_id[3:]
+            elif ord_id:
                 try:
                     t_ord = self.voice_service.execute_tool(
                         db,
@@ -503,11 +785,18 @@ class RAGService:
                         {"tool_name": "get_order_status", "result": {"error": str(exc)}}
                     )
 
-        # 3. Check if customer is confirming resolution after a backend check
+        # 3a. Negative response ("no", "nahi", "नहीं", "not resolved") checked BEFORE affirmative!
+        elif not should_end and _is_negative(raw_input):
+            user_declined = True
+            if call.current_step in {ConversationStep.GIVE_SOLUTION, ConversationStep.CONFIRM_RESULT}:
+                call.current_step = ConversationStep.UNDERSTAND_ISSUE
+                db.commit()
+
+        # 3b. Affirmative response after a backend check ("yes", "haan", "हाँ", "धन्यवाद")
         elif (
             not should_end
             and call.current_step in {ConversationStep.GIVE_SOLUTION, ConversationStep.CONFIRM_RESULT}
-            and _CONFIRM_RE.search(raw_input)
+            and _is_affirmative(raw_input)
         ):
             try:
                 t_res = self.voice_service.execute_tool(
@@ -516,7 +805,7 @@ class RAGService:
                     ticket,
                     "create_resolution",
                     {
-                        "solution_summary": "Verified payment and confirmed order creation with the customer during AI voice call.",
+                        "solution_summary": "Verified payment and confirmed order status with the customer during AI voice call.",
                         "customer_confirmed": True,
                     },
                 )
@@ -532,11 +821,11 @@ class RAGService:
                     call,
                     ticket,
                     CallAnalysisCreate(
-                        summary=f"Resolved ticket {ticket.ticket_number}: verified payment and synced order with customer confirmation.",
+                        summary=f"Resolved ticket {ticket.ticket_number}: verified payment and confirmed resolution with the customer.",
                         intent="payment_deducted_no_order",
                         sentiment="positive",
                         resolution="resolved",
-                        solution="Payment verified and order confirmed.",
+                        solution="Payment verified and order status confirmed.",
                         confidence=0.97,
                     ),
                 )
@@ -544,13 +833,14 @@ class RAGService:
             except Exception:
                 pass
 
-        # 4. Generate natural spoken reply via Gemini (with deterministic RAG fallback when offline)
+        # 4. Generate natural spoken reply via Gemini (with deterministic RAG fallback when offline/no key)
         llm_reply = self._call_gemini_llm(
             ticket=ticket,
             rag_chunks=rag_chunks,
             tool_results=executed_tools,
             history=history[:-1],
             customer_text=redacted_input,
+            reply_mode=reply_mode,
         )
 
         if llm_reply:
@@ -562,6 +852,8 @@ class RAGService:
                 executed_tools=executed_tools,
                 rag_chunks=rag_chunks,
                 should_end=should_end,
+                user_declined=user_declined,
+                reply_mode=reply_mode,
             )
 
         self._append_transcript_turn(db, call.id, "agent", reply_text, language)
@@ -589,14 +881,19 @@ class RAGService:
         executed_tools: list[dict[str, Any]],
         rag_chunks: list[dict[str, Any]],
         should_end: bool,
+        user_declined: bool = False,
+        reply_mode: str = "en",
     ) -> str:
-        is_hinglish = bool(_HINGLISH_RE.search(raw_input))
-
         for tool in executed_tools:
             name = tool["tool_name"]
             res = tool["result"]
             if name == "escalate_ticket":
-                if is_hinglish:
+                if reply_mode == "hi":
+                    return (
+                        f"मैं आपका टिकट {ticket.ticket_number} अभी हमारे सपोर्ट स्पेशलिस्ट को ट्रांसफर कर रहा हूँ। "
+                        "हमारी टीम आपसे जल्द ही संपर्क करेगी।"
+                    )
+                if reply_mode == "hinglish":
                     return (
                         f"Main aapka ticket {ticket.ticket_number} abhi hamare human support specialist ko transfer kar raha hoon. "
                         "Woh aapse jaldi hi sampark karenge."
@@ -607,7 +904,12 @@ class RAGService:
                 )
 
             if name == "create_resolution":
-                if is_hinglish:
+                if reply_mode == "hi":
+                    return (
+                        f"बहुत धन्यवाद! मैंने आपका टिकट {ticket.ticket_number} हल (resolved) मार्क कर दिया है। "
+                        "सुनोसेवा से बात करने के लिए धन्यवाद!"
+                    )
+                if reply_mode == "hinglish":
                     return (
                         f"Bahut shukriya! Maine aapka ticket {ticket.ticket_number} resolved mark kar diya hai. "
                         "SunoSewaAI se baat karne ke liye dhanyavaad!"
@@ -619,6 +921,11 @@ class RAGService:
 
             if name == "check_payment":
                 if "error" in res:
+                    if reply_mode == "hi":
+                        return (
+                            "मैं इस ट्रांज़ैक्शन आईडी को सत्यापित नहीं कर सका। "
+                            "कृपया सही ट्रांज़ैक्शन आईडी बताएं या मुझे किसी इंसान से बात करने के लिए कहें।"
+                        )
                     return (
                         "I could not verify that Transaction ID on your account. "
                         "Please double-check the Transaction ID or ask me to connect you with a person."
@@ -626,9 +933,14 @@ class RAGService:
                 p_status = res.get("status")
                 amt = res.get("amount", 1499.0)
                 txn_id = res.get("transaction_id")
-                ord_id = res.get("order_id", "ORD-1001")
+                ord_id = res.get("order_id") or "ORD-1001"
                 if p_status == "paid":
-                    if is_hinglish:
+                    if reply_mode == "hi":
+                        return (
+                            f"मैंने जांच की है—आपका {txn_id} का ₹{amt:.0f} भुगतान प्राप्त हो गया है और आपका ऑर्डर {ord_id} कन्फर्म हो गया है। "
+                            "क्या मैं इस टिकट को हल मार्क कर दूँ?"
+                        )
+                    if reply_mode == "hinglish":
                         return (
                             f"Maine check kiya hai—aapka payment {txn_id} of rupees {amt:.0f} mil gaya hai aur aapka order {ord_id} confirm ho gaya hai. "
                             "Kya main aapke liye is ticket ko resolved mark kar doon?"
@@ -638,37 +950,95 @@ class RAGService:
                         "Shall I mark your ticket as resolved?"
                     )
                 if p_status == "failed":
+                    if reply_mode == "hi":
+                        return (
+                            f"मैंने {txn_id} की जांच की—बैंक गेटवे पर भुगतान विफल हो गया और कोई ऑर्डर नहीं बना है। "
+                            f"₹{amt:.0f} की राशि 3 से 5 कार्य दिवसों में अपने आप रिफंड हो जाएगी। क्या इससे आपकी समस्या हल हो गई?"
+                        )
+                    if reply_mode == "hinglish":
+                        return (
+                            f"Maine {txn_id} check kiya—payment bank gateway par fail ho gaya aur koi order nahi bana hai. "
+                            f"Rupees {amt:.0f} ka refund 3 se 5 business days mein wapas aa jayega. Kya main is ticket ko resolved mark kar doon?"
+                        )
                     return (
-                        f"I checked transaction {txn_id}—the payment failed at the bank gateway, and your refund of INR {amt:.0f} "
-                        "will reach your account within 3 to 5 business days. Does that answer your question?"
+                        f"I checked transaction {txn_id}—the payment failed at the bank gateway, so no order was created, "
+                        f"and your refund of INR {amt:.0f} will reach your account within 3 to 5 business days. Does that answer your question?"
                     )
                 if p_status == "pending":
+                    if reply_mode == "hi":
+                        return (
+                            f"ट्रांज़ैक्शन {txn_id} (₹{amt:.0f}) अभी बैंक सेटलमेंट में लंबित है और कोई ऑर्डर नहीं बना है। "
+                            "इसमें 24 घंटे तक लग सकते हैं। क्या आप इसे हमारी बिलिंग टीम को एस्केलेट करना चाहेंगे?"
+                        )
                     return (
-                        f"Transaction {txn_id} for INR {amt:.0f} is currently pending bank settlement, which completes within 24 hours. "
-                        "Would you like me to escalate this to our billing team or does that help?"
+                        f"Transaction {txn_id} for INR {amt:.0f} is currently pending bank settlement and no order has been created yet. "
+                        "Settlement completes within 24 hours. Would you like me to escalate this to our billing team or does that help?"
                     )
                 if p_status == "refunded":
+                    if reply_mode == "hi":
+                        return (
+                            f"ट्रांज़ैक्शन {txn_id} (₹{amt:.0f}) पहले ही रिफंड किया जा चुका है और कोई सक्रिय ऑर्डर नहीं है। "
+                            "क्या मैं इस टिकट को हल मार्क कर दूँ?"
+                        )
                     return (
-                        f"Transaction {txn_id} for INR {amt:.0f} has already been refunded to your original payment method. "
+                        f"Transaction {txn_id} for INR {amt:.0f} has already been refunded to your original payment method, with no active order. "
                         "Shall I mark this ticket as resolved?"
                     )
 
             if name == "get_order_status":
+                if "error" in res:
+                    return (
+                        "I could not find that Order ID. Please double-check your Order ID (such as ORD-1001) or ask to speak with a person."
+                    )
                 ord_state = res.get("order_state")
                 ord_id = res.get("order_id") or res.get("lookup_id")
+                if ord_state == "not_created":
+                    return (
+                        f"No order was created for {ord_id}. Please share your Transaction ID so I can check the payment status or escalate this to a specialist."
+                    )
+                if reply_mode == "hi":
+                    return (
+                        f"मैंने ऑर्डर {ord_id} की जांच की है और इसकी स्थिति अभी '{ord_state}' है। "
+                        "क्या इससे आपकी समस्या हल हो गई?"
+                    )
                 return (
                     f"I checked order {ord_id} and its status is currently '{ord_state}'. "
                     "Does that resolve your query today?"
                 )
 
-        # If no tool matched yet, use RAG context to guide the customer toward providing their Transaction/Order ID
-        top_rag = rag_chunks[0]["content"] if rag_chunks else ""
-        if "refund" in raw_input.lower():
+        if user_declined:
+            if reply_mode == "hi":
+                return (
+                    f"कोई बात नहीं, मैंने आपका टिकट {ticket.ticket_number} खुला रखा है। "
+                    "कृपया कोई दूसरा ट्रांज़ैक्शन या ऑर्डर आईडी बताएं, या कहें 'इंसान से बात कराओ' ताकि मैं आपको हमारी टीम से जोड़ सकूँ।"
+                )
+            if reply_mode == "hinglish":
+                return (
+                    f"Koi baat nahi, maine aapka ticket {ticket.ticket_number} open rakha hai. "
+                    "Aap koi doosra Transaction ya Order ID bata sakte hain, ya 'human se baat karni hai' bolein to main team ko transfer kar doonga."
+                )
+            return (
+                f"No problem, I have kept your ticket {ticket.ticket_number} open. "
+                "You can share another Transaction or Order ID to check, or ask me to connect you with a human specialist."
+            )
+
+        if "refund" in raw_input.lower() or "रिफंड" in raw_input:
+            if reply_mode == "hi":
+                return (
+                    "विफल भुगतान 3 से 5 कार्य दिवसों में अपने आप रिफंड हो जाते हैं। "
+                    "कृपया अपना ट्रांज़ैक्शन आईडी, जैसे TXN-1001, बताएं ताकि मैं सही स्थिति जांच सकूँ।"
+                )
             return (
                 "Failed payments are automatically refunded within 3 to 5 business days. "
                 "Please share your Transaction ID, such as TXN-1001, so I can check the exact status of your payment."
             )
-        if is_hinglish:
+
+        if reply_mode == "hi":
+            return (
+                f"मैं आपके टिकट {ticket.ticket_number} में आपकी सहायता कर रहा हूँ। "
+                "कृपया अपना ट्रांज़ैक्शन आईडी (जैसे TXN-1001) या ऑर्डर आईडी बताएं ताकि मैं अभी जांच कर सकूँ।"
+            )
+        if reply_mode == "hinglish":
             return (
                 f"Main aapki ticket {ticket.ticket_number} check kar raha hoon. "
                 "Kripya apna Transaction ID (jaise TXN-1001) ya Order ID batayein taaki main abhi payment aur order status verify kar sakoon."

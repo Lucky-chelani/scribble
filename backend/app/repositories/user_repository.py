@@ -3,7 +3,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.user import User
+from app.models.user import User, UserRole
 
 
 class UserRepository:
@@ -22,12 +22,14 @@ class UserRepository:
         *,
         name: str | None = None,
         phone: str | None = None,
+        role: str = UserRole.CUSTOMER,
     ) -> User:
         user = User(
             email=email,
             password_hash=password_hash,
             name=name.strip() if name else None,
             phone=phone.strip() if phone else None,
+            role=role,
         )
         db.add(user)
         db.commit()

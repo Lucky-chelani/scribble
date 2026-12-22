@@ -156,3 +156,30 @@ class OrderRecordResponse(BaseModel):
     items_summary: str | None
     created_at: datetime
     updated_at: datetime
+
+
+UserRoleLiteral = Literal["customer", "agent", "admin"]
+
+
+class AdminUserRoleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: UserRoleLiteral
+
+
+class AdminUserListItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    email: str
+    name: str | None
+    phone: str | None
+    role: str
+    created_at: datetime
+
+
+class AdminUserListResponse(BaseModel):
+    items: list[AdminUserListItem]
+    total: int
+    limit: int
+    offset: int

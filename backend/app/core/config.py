@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     twilio_phone_number: str | None = None
     public_base_url: str = "https://sunosewaai-backend.onrender.com"
 
+    # Optional bootstrap admin email (auto-promoted on signup)
+    initial_admin_email: str | None = None
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         extra="ignore",

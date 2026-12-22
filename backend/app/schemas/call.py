@@ -11,6 +11,12 @@ class CallCreate(BaseModel):
     transport: Literal["browser"] = "browser"
 
 
+class CallActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    link_key: str | None = None
+
+
 class CallResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

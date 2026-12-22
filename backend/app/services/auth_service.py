@@ -12,7 +12,7 @@ from app.core.security import (
     hash_refresh_token,
     verify_password,
 )
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.repositories.auth_session_repository import AuthSessionRepository
 from app.repositories.user_repository import UserRepository
 
@@ -54,6 +54,13 @@ class AuthService:
         if self.users.get_by_email(db, email):
             raise EmailAlreadyRegisteredError()
 
+        bootstrap_email = (
+            settings.initial_admin_email.strip().lower()
+            if settings.initial_admin_email
+            else None
+        )
+        role = UserRole.ADMIN if bootstrap_email and email == bootstrap_email else UserRole.CUSTOMER
+
         try:
             return self.users.create(
                 db=db,
@@ -61,6 +68,7 @@ class AuthService:
                 password_hash=hash_password(password),
                 name=name,
                 phone=phone,
+                role=role,
             )
         except IntegrityError:
             # Do requests ek saath aayein to DB ka UNIQUE constraint rokta hai.

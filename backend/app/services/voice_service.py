@@ -1,3 +1,4 @@
+import re
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -239,6 +240,29 @@ class VoiceService:
                 "The transaction or order belongs to another customer"
             )
 
+    def _has_digit(self, value: str) -> bool:
+        return bool(re.search(r"\d", value))
+
+    def _infer_payment_status_from_id(self, txn_id: str) -> str:
+        if "FAIL" in txn_id:
+            return "failed"
+        if "PEND" in txn_id:
+            return "pending"
+        if "REFUND" in txn_id:
+            return "refunded"
+        return "paid"
+
+    def _build_order_code(self, identifier: str) -> str:
+        cleaned = re.sub(r"[^A-Z0-9]", "", identifier.upper())
+        for prefix in ("TXN", "ORD"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+                break
+        digits_and_tail = cleaned[-6:] if cleaned else "1001"
+        if not self._has_digit(digits_and_tail):
+            digits_and_tail = "1001"
+        return f"ORD-{digits_and_tail}"
+
     def _tool_check_payment(
         self, db: Session, call: Call, ticket: Ticket, inputs: dict[str, Any]
     ) -> dict[str, Any]:
@@ -254,6 +278,11 @@ class VoiceService:
         payment = db.scalar(
             select(PaymentRecord).where(PaymentRecord.transaction_id == txn_id)
         )
+        if payment is None and not self._has_digit(txn_id):
+            raise ToolInputValidationError(
+                "transaction_id must contain at least one digit (for example, TXN-1001)"
+            )
+
         user = db.get(User, ticket.user_id) if ticket.user_id else None
         cust_email = user.email if user else ticket.guest_email
         cust_phone = user.phone if user else ticket.guest_phone
@@ -268,15 +297,7 @@ class VoiceService:
             )
         else:
             # Auto-seed a real PaymentRecord in PostgreSQL if not yet inserted
-            inferred_status = (
-                "failed"
-                if "FAIL" in txn_id
-                else "pending"
-                if "PEND" in txn_id
-                else "refunded"
-                if "REFUND" in txn_id
-                else "paid"
-            )
+            inferred_status = self._infer_payment_status_from_id(txn_id)
             payment = PaymentRecord(
                 transaction_id=txn_id,
                 user_id=ticket.user_id,
@@ -301,7 +322,7 @@ class VoiceService:
             )
             was_already_created = order_rec is not None and order_rec.order_state != "not_created"
             if order_rec is None:
-                ord_code = payment.order_id or f"ORD-{txn_id[-4:] if len(txn_id) >= 4 else '1001'}"
+                ord_code = payment.order_id or self._build_order_code(txn_id)
                 order_rec = OrderRecord(
                     order_id=ord_code,
                     transaction_id=payment.transaction_id,
@@ -340,8 +361,9 @@ class VoiceService:
                 "amount": float(payment.amount),
                 "currency": payment.currency,
                 "order_created": False,
+                "order_id": None,
                 "refund_eta": payment.refund_eta or "3-5 business days",
-                "message": "Payment failed at bank gateway; auto-refund initiated within 3-5 business days.",
+                "message": "Payment failed at bank gateway; no order was created and auto-refund is initiated within 3-5 business days.",
             }
         if payment.status == "pending":
             return {
@@ -350,7 +372,8 @@ class VoiceService:
                 "amount": float(payment.amount),
                 "currency": payment.currency,
                 "order_created": False,
-                "message": "Payment is currently pending settlement with the bank.",
+                "order_id": None,
+                "message": "Payment is currently pending settlement with the bank; no order has been created yet.",
             }
         return {
             "transaction_id": payment.transaction_id,
@@ -358,7 +381,8 @@ class VoiceService:
             "amount": float(payment.amount),
             "currency": payment.currency,
             "order_created": False,
-            "message": "Amount has already been refunded to the original payment method.",
+            "order_id": None,
+            "message": "Amount has already been refunded to the original payment method; no active order exists.",
         }
 
     def _tool_get_order_status(
@@ -410,9 +434,48 @@ class VoiceService:
                 "message": f"Order {order_rec.order_id} is '{order_rec.order_state}'.",
             }
 
-        # Create/link real OrderRecord in PostgreSQL if looked up directly
+        if not self._has_digit(identifier):
+            raise ToolInputValidationError(
+                "order_id or transaction_id must contain at least one digit (for example, ORD-1001 or TXN-1001)"
+            )
+
+        # Never create a confirmed order if the linked payment failed, is pending, or was refunded
+        if txn_id:
+            payment = db.scalar(
+                select(PaymentRecord).where(PaymentRecord.transaction_id == txn_id)
+            )
+            if payment is not None:
+                self._verify_record_ownership(
+                    db,
+                    ticket,
+                    rec_user_id=payment.user_id,
+                    rec_email=payment.customer_email,
+                    rec_phone=payment.customer_phone,
+                )
+                if payment.status != "paid":
+                    return {
+                        "lookup_id": identifier,
+                        "order_id": None,
+                        "order_state": "not_created",
+                        "payment_status": payment.status,
+                        "order_date": None,
+                        "message": f"No order was created because payment {txn_id} has status '{payment.status}'.",
+                    }
+            else:
+                inferred_status = self._infer_payment_status_from_id(txn_id)
+                if inferred_status != "paid":
+                    return {
+                        "lookup_id": identifier,
+                        "order_id": None,
+                        "order_state": "not_created",
+                        "payment_status": inferred_status,
+                        "order_date": None,
+                        "message": f"No order was created because payment {txn_id} has status '{inferred_status}'.",
+                    }
+
+        # Create/link real OrderRecord in PostgreSQL only when valid & paid (or direct valid order lookup)
         user = db.get(User, ticket.user_id) if ticket.user_id else None
-        ord_code = order_id or f"ORD-{identifier[-4:] if len(identifier) >= 4 else '1001'}"
+        ord_code = order_id or self._build_order_code(identifier)
         order_rec = OrderRecord(
             order_id=ord_code,
             transaction_id=txn_id or None,

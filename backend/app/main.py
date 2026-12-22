@@ -7,7 +7,7 @@ import app.models  # noqa: F401
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.calls import router as calls_router
-from app.api.public import router as public_router
+from app.api.public import build_service_status, router as public_router
 from app.api.recordings import router as recordings_router
 from app.api.telephony import router as telephony_router
 from app.api.tickets import router as tickets_router
@@ -58,3 +58,8 @@ app.include_router(telephony_router)
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/health/details")
+def health_details():
+    return build_service_status()
