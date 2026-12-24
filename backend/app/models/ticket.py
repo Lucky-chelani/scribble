@@ -73,6 +73,12 @@ class Ticket(Base):
         index=True,
     )
 
+    order_id: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
+
     original_query: Mapped[str] = mapped_column(Text, nullable=False)
 
     category: Mapped[str | None] = mapped_column(String(100), nullable=True)

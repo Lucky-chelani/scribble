@@ -17,8 +17,16 @@ class AdminTicketUpdate(BaseModel):
 
     status: TicketStatusLiteral | None = None
     assigned_to: UUID | None = None
+    unassign: bool = False
     category: str | None = Field(default=None, max_length=100)
     note: str | None = Field(default=None, max_length=5000)
+
+
+class AdminTicketAssignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    assigned_to: UUID | None = None
+    note: str | None = Field(default=None, max_length=2000)
 
 
 class TicketEventResponse(BaseModel):
@@ -140,6 +148,12 @@ class OrderRecordCreate(BaseModel):
         "not_created", "confirmed", "processing", "shipped", "delivered", "cancelled"
     ] = "confirmed"
     items_summary: str | None = Field(default=None, max_length=2000)
+    description: str | None = Field(default=None, max_length=4000)
+    shipping_status: str = Field(default="processing", max_length=40)
+    tracking_number: str | None = Field(default=None, max_length=80)
+    courier_name: str | None = Field(default=None, max_length=80)
+    estimated_delivery: str | None = Field(default=None, max_length=50)
+    shipping_address_masked: str | None = Field(default=None, max_length=255)
 
 
 class OrderRecordResponse(BaseModel):
@@ -149,11 +163,23 @@ class OrderRecordResponse(BaseModel):
     order_id: str
     transaction_id: str | None
     user_id: UUID | None
+    customer_name: str | None = None
     customer_email: str | None
     customer_phone: str | None
     amount: float
+    currency: str = "INR"
     order_state: str
     items_summary: str | None
+    description: str | None = None
+    payment_status: str | None = None
+    payment_method: str | None = None
+    refund_eta: str | None = None
+    shipping_status: str = "processing"
+    tracking_number: str | None = None
+    courier_name: str | None = None
+    estimated_delivery: str | None = None
+    shipping_address_masked: str | None = None
+    linked_tickets_count: int | None = None
     created_at: datetime
     updated_at: datetime
 

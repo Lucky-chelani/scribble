@@ -43,6 +43,7 @@ Handling Speech-to-Text & Tools:
 - Call `escalate_ticket` whenever the customer asks to speak with a human/agent/manager, when an issue needs engineering or manual billing help, or when you cannot safely resolve it after helping.
 
 Category-Specific Support:
+- When a "Linked Order, Payment & Shipping Context" block is already provided, use those EXACT facts right from the first sentence! Do NOT ask the customer for a Transaction ID or Order ID you already have. Reference the product name, payment status, transaction ID, shipping status, courier, tracking number, and estimated delivery naturally.
 - Technical / app issues (slow app, lag, crashes, late responses, login problems): Do NOT ask for a Transaction ID or Order ID! Acknowledge the frustration, ask one quick diagnostic question (e.g., which screen/action is slow or whether it happens on Wi-Fi vs mobile data), share practical troubleshooting steps (force-close & reopen, clear cache, switch network, update app), and offer to escalate to our technical team via `escalate_ticket` if it continues.
 - Payment issues (deducted but no order, failed/pending refund): Ask for the Transaction ID, check it right away, and explain the exact result and refund timeline (3-5 business days for failed, up to 24 hours for pending).
 - Order issues (where is my order, tracking): Ask for the Order ID or Transaction ID, check it right away, and share the exact status.
@@ -357,13 +358,22 @@ class VoiceService:
             return {
                 "transaction_id": payment.transaction_id,
                 "status": payment.status,
+                "payment_method": payment.payment_method,
                 "amount": float(payment.amount),
                 "currency": payment.currency,
                 "order_created": was_already_created,
                 "order_id": payment.order_id,
+                "order_state": order_rec.order_state,
+                "shipping_status": order_rec.shipping_status,
+                "courier_name": order_rec.courier_name,
+                "tracking_number": order_rec.tracking_number,
+                "estimated_delivery": order_rec.estimated_delivery,
+                "items_summary": order_rec.items_summary,
+                "description": order_rec.description,
                 "message": (
                     f"Payment of {payment.currency} {float(payment.amount):.2f} was received, "
-                    f"and order {payment.order_id} is now synced and confirmed in the database."
+                    f"and order {payment.order_id} is '{order_rec.order_state}' "
+                    f"(shipping: {order_rec.shipping_status})."
                 ),
             }
 
@@ -438,13 +448,35 @@ class VoiceService:
                 rec_email=order_rec.customer_email,
                 rec_phone=order_rec.customer_phone,
             )
+            pay_rec = db.scalar(
+                select(PaymentRecord).where(
+                    PaymentRecord.transaction_id == order_rec.transaction_id
+                )
+            ) if order_rec.transaction_id else db.scalar(
+                select(PaymentRecord).where(PaymentRecord.order_id == order_rec.order_id)
+            )
             return {
                 "lookup_id": identifier,
                 "order_id": order_rec.order_id,
+                "transaction_id": order_rec.transaction_id or (pay_rec.transaction_id if pay_rec else None),
+                "payment_status": pay_rec.status if pay_rec else None,
+                "refund_eta": pay_rec.refund_eta if pay_rec else None,
                 "order_state": order_rec.order_state,
+                "shipping_status": order_rec.shipping_status,
+                "courier_name": order_rec.courier_name,
+                "tracking_number": order_rec.tracking_number,
+                "estimated_delivery": order_rec.estimated_delivery,
+                "shipping_address_masked": order_rec.shipping_address_masked,
+                "items_summary": order_rec.items_summary,
+                "description": order_rec.description,
                 "amount": float(order_rec.amount),
                 "order_date": order_rec.created_at.date().isoformat(),
-                "message": f"Order {order_rec.order_id} is '{order_rec.order_state}'.",
+                "message": (
+                    f"Order {order_rec.order_id} ({order_rec.items_summary or 'item'}) is "
+                    f"'{order_rec.order_state}' with shipping status '{order_rec.shipping_status}'"
+                    + (f" via {order_rec.courier_name} (tracking {order_rec.tracking_number})" if order_rec.tracking_number else "")
+                    + (f", estimated delivery {order_rec.estimated_delivery}." if order_rec.estimated_delivery else ".")
+                ),
             }
 
         if not self._has_digit(identifier):

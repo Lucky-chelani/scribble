@@ -17,7 +17,9 @@ from app.models.call import Call, CallStatus, ConversationStep
 from app.models.knowledge import KnowledgeChunk
 from app.models.ticket import Ticket
 from app.models.transcript import Transcript, TranscriptSegment
+from app.models.user import User
 from app.schemas.voice import CallAnalysisCreate
+from app.services.order_service import get_order_for_ticket, get_payment_for_order
 from app.services.voice_service import STARTER_INSTRUCTIONS, VoiceService
 
 logger = logging.getLogger(__name__)
@@ -637,6 +639,42 @@ class RAGService:
         )
         return [{"speaker": s.speaker, "text": s.text} for s in segments]
 
+    def _build_order_context(self, db: Session | None, ticket: Ticket) -> str:
+        if db is None:
+            return ""
+        lines: list[str] = []
+        if ticket.assigned_to:
+            staff = db.get(User, ticket.assigned_to)
+            if staff:
+                lines.append(f"- Assigned Staff: {staff.name or staff.email}")
+
+        order = get_order_for_ticket(db, ticket)
+        if order is None:
+            return "\n".join(lines)
+
+        pay = get_payment_for_order(db, order)
+        lines.extend([
+            "\nLinked Order, Payment & Shipping Context (already verified in database — DO NOT ask the customer to repeat these IDs):",
+            f"- Order ID: {order.order_id}",
+            f"- Items: {order.items_summary or 'N/A'}",
+            f"- Description: {order.description or 'N/A'}",
+            f"- Amount: {pay.currency if pay else 'INR'} {float(order.amount):.2f}",
+            f"- Transaction ID: {order.transaction_id or (pay.transaction_id if pay else 'N/A')}",
+            f"- Payment Status: {pay.status if pay else 'unknown'}"
+            + (f" ({pay.payment_method})" if pay and pay.payment_method else ""),
+        ])
+        if pay and pay.refund_eta:
+            lines.append(f"- Refund ETA: {pay.refund_eta}")
+        lines.extend([
+            f"- Order State: {order.order_state}",
+            f"- Shipping Status: {order.shipping_status or 'processing'}",
+            f"- Courier: {order.courier_name or 'Not yet assigned'}",
+            f"- Tracking Number: {order.tracking_number or 'Not yet generated'}",
+            f"- Estimated Delivery: {order.estimated_delivery or 'Pending'}",
+            f"- Delivery Location: {order.shipping_address_masked or 'N/A'}",
+        ])
+        return "\n".join(lines)
+
     def _build_system_prompt(
         self,
         *,
@@ -645,6 +683,7 @@ class RAGService:
         reply_mode: str,
         tool_results: list[dict[str, Any]] | None = None,
         call: Call | None = None,
+        db: Session | None = None,
     ) -> str:
         rag_context = "\n".join(
             f"- [{c['title']}]: {c['content']}" for c in rag_chunks
@@ -661,6 +700,7 @@ class RAGService:
             extra_tools = "\nRecent Tool Results:\n" + "\n".join(
                 f"- {t['tool_name']}: {t['result']}" for t in tool_results
             )
+        order_context = self._build_order_context(db, ticket)
         step_line = f"\n- Call Step: {call.current_step}" if call else ""
         return (
             f"{STARTER_INSTRUCTIONS}\n\n"
@@ -670,7 +710,8 @@ class RAGService:
             f"- Customer Name: {ticket.guest_name or 'Customer'}\n"
             f"- Category: {ticket.category or 'general'}\n"
             f"- Original Query: {ticket.original_query}\n"
-            f"- Ticket Status: {ticket.status}{step_line}\n\n"
+            f"- Ticket Status: {ticket.status}{step_line}"
+            f"{order_context}\n\n"
             f"Relevant Support SOPs (RAG Knowledge Base):\n{rag_context}\n"
             f"{extra_tools}"
         )
@@ -792,19 +833,25 @@ class RAGService:
         ticket: Ticket,
         rag_chunks: list[dict[str, Any]],
         reply_mode: str,
+        db: Session | None = None,
     ) -> str | None:
         system_prompt = self._build_system_prompt(
             ticket=ticket,
             rag_chunks=rag_chunks,
             reply_mode=reply_mode,
+            db=db,
+        )
+        has_order = bool(ticket.order_id)
+        order_hint = (
+            "Their exact linked order, payment, and shipping details are already in your context — briefly mention the item/order ID and current payment or shipping status right away, and ask how you can help further. Do NOT ask them for their Transaction ID or Order ID."
+            if has_order
+            else "Only ask for a Transaction ID or Order ID if the ticket is actually about a payment or order."
         )
         opening_instruction = (
             f"Start the voice call right now with customer '{cust_name}'. "
             f"Briefly mention this call is recorded for quality and support, acknowledge their specific ticket "
-            f"({ticket.ticket_number}, category '{ticket.category or 'general'}', query: '{ticket.original_query}'), "
-            "and ask ONE natural, relevant follow-up question tailored to their actual issue. "
-            "Only ask for a Transaction ID or Order ID if the ticket is actually about a payment or order. "
-            "Keep it warm, natural, and concise (2-3 short spoken sentences)."
+            f"({ticket.ticket_number}, category '{ticket.category or 'general'}', query: '{ticket.original_query}'). "
+            f"{order_hint} Keep it warm, natural, and concise (2-3 short spoken sentences)."
         )
         data = self._call_gemini_api(
             system_prompt=system_prompt,
@@ -931,6 +978,7 @@ class RAGService:
             rag_chunks=rag_chunks,
             reply_mode=reply_mode,
             call=call,
+            db=db,
         )
         contents = self._build_gemini_contents(history, customer_text)
         executed_tools: list[dict[str, Any]] = []
@@ -1088,19 +1136,25 @@ class RAGService:
         ticket: Ticket,
         rag_chunks: list[dict[str, Any]],
         reply_mode: str,
+        db: Session | None = None,
     ) -> str | None:
         system_prompt = self._build_system_prompt(
             ticket=ticket,
             rag_chunks=rag_chunks,
             reply_mode=reply_mode,
+            db=db,
+        )
+        has_order = bool(ticket.order_id)
+        order_hint = (
+            "Their exact linked order, payment, and shipping details are already in your context — briefly mention the item/order ID and current payment or shipping status right away, and ask how you can help further. Do NOT ask them for their Transaction ID or Order ID."
+            if has_order
+            else "Only ask for a Transaction ID or Order ID if the ticket is actually about a payment or order."
         )
         opening_instruction = (
             f"Start the voice call right now with customer '{cust_name}'. "
             f"Briefly mention this call is recorded for quality and support, acknowledge their specific ticket "
-            f"({ticket.ticket_number}, category '{ticket.category or 'general'}', query: '{ticket.original_query}'), "
-            "and ask ONE natural, relevant follow-up question tailored to their actual issue. "
-            "Only ask for a Transaction ID or Order ID if the ticket is actually about a payment or order. "
-            "Keep it warm, natural, and concise (2-3 short spoken sentences)."
+            f"({ticket.ticket_number}, category '{ticket.category or 'general'}', query: '{ticket.original_query}'). "
+            f"{order_hint} Keep it warm, natural, and concise (2-3 short spoken sentences)."
         )
         data = self._call_deepseek_api(
             system_prompt=system_prompt,
@@ -1135,6 +1189,7 @@ class RAGService:
             rag_chunks=rag_chunks,
             reply_mode=reply_mode,
             call=call,
+            db=db,
         )
         messages: list[dict[str, Any]] = []
         for turn in history[-12:]:
@@ -1259,6 +1314,7 @@ class RAGService:
                     ticket=ticket,
                     rag_chunks=rag_chunks,
                     reply_mode=reply_mode,
+                    db=db,
                 )
                 if greeting:
                     reply_source = "gemini"
@@ -1268,6 +1324,7 @@ class RAGService:
                     ticket=ticket,
                     rag_chunks=rag_chunks,
                     reply_mode=reply_mode,
+                    db=db,
                 )
                 if greeting:
                     reply_source = "deepseek"

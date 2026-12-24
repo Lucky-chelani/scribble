@@ -25,6 +25,7 @@ from app.schemas.voice import (
     VoiceSessionResponse,
 )
 from app.services.rag_service import RAGService
+from app.services.tts_service import TTSService
 from app.services.voice_service import (
     AnalysisNotFoundError,
     ToolInputValidationError,
@@ -36,6 +37,7 @@ router = APIRouter(tags=["Voice & Agent Tools"])
 
 service = VoiceService()
 rag_service = RAGService()
+tts_service = TTSService()
 
 
 def _get_call_and_ticket_or_404(
@@ -233,10 +235,20 @@ def converse_with_ai_agent(
         )
     verify_ticket_link_or_user(ticket, provided_key, current_user)
 
-    return rag_service.converse_turn(
+    result = rag_service.converse_turn(
         db,
         call=call,
         ticket=ticket,
         customer_text=payload.customer_text,
         language=payload.language,
     )
+    if payload.include_audio:
+        audio_b64, chosen_voice = tts_service.synthesize_base64_sync(
+            result["reply_text"],
+            language=payload.language,
+            voice=payload.voice,
+        )
+        result["audio_base64"] = audio_b64
+        result["audio_content_type"] = "audio/mpeg" if audio_b64 else None
+        result["tts_voice"] = chosen_voice
+    return result

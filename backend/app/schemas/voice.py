@@ -104,6 +104,8 @@ class ConverseTurnRequest(BaseModel):
     customer_text: str = Field(default="", max_length=5000)
     language: str = Field(default="en", max_length=16)
     link_key: str | None = None
+    include_audio: bool = False
+    voice: str | None = Field(default=None, max_length=80)
 
 
 class ConverseTurnResponse(BaseModel):
@@ -118,3 +120,6 @@ class ConverseTurnResponse(BaseModel):
     rag_context: list[dict[str, Any]]
     should_end_call: bool
     reply_source: str | None = None
+    audio_base64: str | None = None
+    audio_content_type: str | None = None
+    tts_voice: str | None = None

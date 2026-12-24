@@ -12,6 +12,7 @@ from pydantic import (
 )
 
 from app.schemas.call import CallResponse
+from app.schemas.order import OrderSummaryResponse
 
 QueryStr = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=5, max_length=10000)
@@ -32,6 +33,7 @@ class PublicTicketCreate(BaseModel):
 
     original_query: QueryStr
     category: CategoryStr | None = None
+    order_id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] | None = None
     guest_name: NameStr | None = None
     guest_email: EmailStr | None = None
     guest_phone: PhoneStr | None = None
@@ -52,6 +54,8 @@ class PublicTicketCreatedResponse(BaseModel):
     status: str
     original_query: str
     category: str | None
+    order_id: str | None = None
+    order: OrderSummaryResponse | None = None
     link_key: str
     private_url: str
     link_expires_at: datetime
@@ -65,6 +69,9 @@ class PublicTicketDetailResponse(BaseModel):
     status: str
     original_query: str
     category: str | None
+    order_id: str | None = None
+    order: OrderSummaryResponse | None = None
+    assigned_to_name: str | None = None
     consent_at: datetime | None
     consent_version: str | None
     created_at: datetime

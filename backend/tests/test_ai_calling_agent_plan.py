@@ -1147,3 +1147,152 @@ def test_deepseek_fallback_when_gemini_fails_and_twilio_voice(
     tw = client.post(f"/api/telephony/twilio/voice?call_id={call_id}")
     assert tw.status_code == 200
     assert 'voice="Polly.Aditi"' in tw.text
+
+
+def test_orders_seeding_ticket_linking_staff_assign_ai_context_and_tts(
+    client, db_session, monkeypatch
+):
+    from app.core.config import settings
+    from app.models.ticket import Ticket
+    from app.services.rag_service import RAGService
+    from app.services.tts_service import TTSService
+
+    # Create admin, agent, and two customers
+    _, admin_headers = make_user(client, db_session, "opsadmin@example.com", role=UserRole.ADMIN)
+    agent_id, _ = make_user(client, db_session, "opsagent@example.com", role=UserRole.AGENT)
+    _, c1_headers = make_user(client, db_session, "buyer1@example.com")
+    _, c2_headers = make_user(client, db_session, "buyer2@example.com")
+
+    # 1. Admin seeds realistic orders for all existing users (idempotent)
+    seed1 = client.post("/api/admin/orders/seed-for-users", headers=admin_headers)
+    assert seed1.status_code == 200, seed1.text
+    assert seed1.json()["users_processed"] == 4
+    assert seed1.json()["orders_created"] == 12
+    assert seed1.json()["payments_created"] == 12
+
+    seed2 = client.post("/api/admin/orders/seed-for-users", headers=admin_headers)
+    assert seed2.status_code == 200
+    assert seed2.json()["orders_created"] == 0
+
+    # 2. Customer 1 sees only their own orders (with rich shipping & payment details)
+    my_orders = client.get("/api/orders/me", headers=c1_headers)
+    assert my_orders.status_code == 200, my_orders.text
+    assert my_orders.json()["total"] == 3
+    shipped_order = next(o for o in my_orders.json()["items"] if o["shipping_status"] == "in_transit")
+    assert shipped_order["description"]
+    assert shipped_order["courier_name"] == "Delhivery"
+    assert shipped_order["tracking_number"]
+    assert shipped_order["payment_status"] == "paid"
+
+    # Customer 2 cannot read Customer 1's order
+    assert client.get(f"/api/orders/{shipped_order['order_id']}", headers=c2_headers).status_code == 404
+
+    # Customer 2 cannot attach Customer 1's order to their ticket
+    bad_tkt = client.post(
+        "/api/tickets",
+        headers=c2_headers,
+        json={"original_query": "Where is this order?", "category": "order", "order_id": shipped_order["order_id"], "auto_call": False},
+    )
+    assert bad_tkt.status_code == 404
+
+    # 3. Customer 1 creates a ticket linked to their order
+    good_tkt = client.post(
+        "/api/tickets",
+        headers=c1_headers,
+        json={
+            "original_query": "Where is my neckband delivery?",
+            "category": "order",
+            "order_id": shipped_order["order_id"],
+            "auto_call": False,
+        },
+    )
+    assert good_tkt.status_code == 201, good_tkt.text
+    tkt_body = good_tkt.json()
+    assert tkt_body["order_id"] == shipped_order["order_id"]
+    assert tkt_body["order"]["shipping_status"] == "in_transit"
+    assert tkt_body["order"]["courier_name"] == "Delhivery"
+
+    # 4. Admin updates order shipping status & assigns ticket to staff agent
+    upd_ord = client.patch(
+        f"/api/admin/orders/{shipped_order['order_id']}",
+        headers=admin_headers,
+        json={"shipping_status": "out_for_delivery", "estimated_delivery": "2026-12-25"},
+    )
+    assert upd_ord.status_code == 200, upd_ord.text
+    assert upd_ord.json()["shipping_status"] == "out_for_delivery"
+    assert upd_ord.json()["linked_tickets_count"] == 1
+
+    assign_r = client.patch(
+        f"/api/admin/tickets/{tkt_body['id']}/assign",
+        headers=admin_headers,
+        json={"assigned_to": agent_id, "note": "Handling delivery escalation"},
+    )
+    assert assign_r.status_code == 200, assign_r.text
+    assert assign_r.json()["assigned_to"] == agent_id
+    assert assign_r.json()["assigned_to_email"] == "opsagent@example.com"
+
+    # Filter tickets by assigned_to and order_id
+    filtered = client.get(
+        f"/api/admin/tickets?assigned_to={agent_id}&order_id={shipped_order['order_id']}",
+        headers=admin_headers,
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+
+    # Filter orders by shipping_status
+    ord_filtered = client.get(
+        "/api/admin/orders?shipping_status=out_for_delivery",
+        headers=admin_headers,
+    )
+    assert ord_filtered.status_code == 200
+    assert len(ord_filtered.json()) == 1
+
+    # Unassign ticket cleanly
+    unassign_r = client.patch(
+        f"/api/admin/tickets/{tkt_body['id']}/assign",
+        headers=admin_headers,
+        json={"assigned_to": None},
+    )
+    assert unassign_r.status_code == 200
+    assert unassign_r.json()["assigned_to"] is None
+
+    # 5. AI prompt context includes full order description, TXN ID, payment & shipping status
+    db_tkt = db_session.get(Ticket, UUID(tkt_body["id"]))
+    ctx = RAGService()._build_order_context(db_session, db_tkt)
+    assert shipped_order["order_id"] in ctx
+    assert shipped_order["transaction_id"] in ctx
+    assert "out_for_delivery" in ctx
+    assert "Delhivery" in ctx
+    assert "Neckband Pro" in ctx
+
+    # 6. Backend-managed Neural TTS endpoints + converse(include_audio=True)
+    async def _fake_synth(self, text, *, language=None, voice=None, rate=None):
+        return b"FAKE_MP3_BYTES", self.resolve_voice(text, language=language, requested_voice=voice)
+
+    monkeypatch.setattr(TTSService, "synthesize_mp3_async", _fake_synth)
+
+    voices_r = client.get("/api/tts/voices")
+    assert voices_r.status_code == 200
+    assert voices_r.json()["default_voice_hi"] == "hi-IN-SwaraNeural"
+
+    speak_r = client.post("/api/tts/speak", json={"text": "नमस्ते लकी जी!", "language": "hi-IN"})
+    assert speak_r.status_code == 200
+    assert speak_r.headers["content-type"] == "audio/mpeg"
+    assert speak_r.headers["x-tts-voice"] == "hi-IN-SwaraNeural"
+    assert speak_r.content == b"FAKE_MP3_BYTES"
+
+    call_id = client.post(
+        f"/api/tickets/{tkt_body['id']}/calls",
+        headers=c1_headers,
+    ).json()["id"]
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "deepseek_api_key", None)
+    conv_r = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers=c1_headers,
+        json={"customer_text": "__start__", "language": "hi-IN", "include_audio": True},
+    )
+    assert conv_r.status_code == 200, conv_r.text
+    assert conv_r.json()["audio_content_type"] == "audio/mpeg"
+    assert conv_r.json()["tts_voice"] == "hi-IN-SwaraNeural"
+    assert conv_r.json()["audio_base64"]

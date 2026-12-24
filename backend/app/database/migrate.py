@@ -34,6 +34,16 @@ POSTGRES_ALTER_STATEMENTS = [
     "ALTER TABLE calls ADD COLUMN IF NOT EXISTS current_step VARCHAR(50) NOT NULL DEFAULT 'greet_and_notify'",
     # 4. recordings: add delete_after
     "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS delete_after TIMESTAMPTZ",
+    # 5. tickets: link optional order_id
+    "ALTER TABLE tickets ADD COLUMN IF NOT EXISTS order_id VARCHAR(64)",
+    "CREATE INDEX IF NOT EXISTS ix_tickets_order_id ON tickets (order_id)",
+    # 6. orders: rich product description & shipping tracking fields
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS description TEXT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_status VARCHAR(40) NOT NULL DEFAULT 'processing'",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_number VARCHAR(80)",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_name VARCHAR(80)",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS estimated_delivery VARCHAR(50)",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_address_masked VARCHAR(255)",
 ]
 
 

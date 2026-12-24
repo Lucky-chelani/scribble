@@ -24,6 +24,7 @@ class TicketService:
         original_query: str,
         category: str | None,
         *,
+        order_id: str | None = None,
         phone: str | None = None,
         user_phone: str | None = None,
         auto_call: bool = True,
@@ -39,6 +40,7 @@ class TicketService:
             user_id=user_id,
             original_query=query,
             category=clean_category or None,
+            order_id=order_id,
         )
 
         target_phone = phone or user_phone

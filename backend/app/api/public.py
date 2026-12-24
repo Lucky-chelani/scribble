@@ -18,6 +18,7 @@ from app.models.user import User, UserRole
 from app.repositories.call_repository import CallRepository
 from app.repositories.ticket_repository import TicketRepository
 from app.schemas.call import CallCreate, CallResponse
+from app.services.order_service import get_order_for_ticket, serialize_order
 from app.services.rag_service import RAGService
 from app.services.telephony_service import TelephonyService
 from app.schemas.public import (
@@ -115,11 +116,13 @@ def create_public_ticket(
 
     clean_category = payload.category.strip().lower() if payload.category else None
     clean_email = payload.guest_email.strip().lower() if payload.guest_email else None
+    clean_order_id = payload.order_id.strip().upper() if payload.order_id else None
 
     ticket = tickets_repo.create_guest(
         db,
         original_query=payload.original_query.strip(),
         category=clean_category or None,
+        order_id=clean_order_id or None,
         guest_name=payload.guest_name,
         guest_email=clean_email,
         guest_phone=payload.guest_phone,
@@ -139,12 +142,20 @@ def create_public_ticket(
             actor_type="guest",
         )
 
+    matched_order = None
+    if ticket.order_id and clean_email:
+        ord_rec = get_order_for_ticket(db, ticket)
+        if ord_rec and ord_rec.customer_email and ord_rec.customer_email.lower() == clean_email:
+            matched_order = serialize_order(db, ord_rec)
+
     return PublicTicketCreatedResponse(
         id=ticket.id,
         ticket_number=ticket.ticket_number,
         status=ticket.status,
         original_query=ticket.original_query,
         category=ticket.category,
+        order_id=ticket.order_id,
+        order=matched_order,
         link_key=raw_key,
         private_url=f"/tickets/{ticket.ticket_number}#key={raw_key}",
         link_expires_at=expires_at,
@@ -187,12 +198,37 @@ def get_public_ticket(
             latest_resolution = latest_analysis.resolution
             latest_summary = latest_analysis.summary
 
+    assigned_name = None
+    if ticket.assigned_to:
+        staff = db.get(User, ticket.assigned_to)
+        if staff:
+            assigned_name = staff.name or staff.email.split("@")[0]
+
+    matched_order = None
+    if ticket.order_id:
+        ord_rec = get_order_for_ticket(db, ticket)
+        if ord_rec:
+            is_staff = current_user is not None and current_user.role in {UserRole.AGENT, UserRole.ADMIN}
+            owner_match = (
+                (current_user is not None and ord_rec.user_id == current_user.id)
+                or (
+                    ticket.guest_email
+                    and ord_rec.customer_email
+                    and ord_rec.customer_email.lower() == ticket.guest_email.lower()
+                )
+            )
+            if is_staff or owner_match:
+                matched_order = serialize_order(db, ord_rec)
+
     return PublicTicketDetailResponse(
         id=ticket.id,
         ticket_number=ticket.ticket_number,
         status=ticket.status,
         original_query=ticket.original_query,
         category=ticket.category,
+        order_id=ticket.order_id,
+        order=matched_order,
+        assigned_to_name=assigned_name,
         consent_at=ticket.consent_at,
         consent_version=ticket.consent_version,
         created_at=ticket.created_at,
@@ -287,6 +323,9 @@ def build_service_status() -> dict:
         "twilio_has_phone_number": bool(settings.twilio_phone_number),
         "twilio_voice_hi": settings.twilio_voice_hi,
         "twilio_voice_en": settings.twilio_voice_en,
+        "tts_enabled": settings.tts_enabled,
+        "tts_voice_hi": settings.tts_voice_hi,
+        "tts_voice_en": settings.tts_voice_en,
         "storage_configured": bool(
             settings.s3_bucket
             and settings.s3_access_key_id

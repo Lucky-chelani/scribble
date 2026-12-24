@@ -7,11 +7,13 @@ import app.models  # noqa: F401
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.calls import router as calls_router
+from app.api.orders import router as orders_router
 from app.api.public import build_service_status, router as public_router
 from app.api.recordings import router as recordings_router
 from app.api.telephony import router as telephony_router
 from app.api.tickets import router as tickets_router
 from app.api.transcripts import router as transcripts_router
+from app.api.tts import router as tts_router
 from app.api.voice import router as voice_router
 from app.core.config import settings
 from app.database.migrate import sync_database_schema
@@ -47,8 +49,10 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(public_router)
 app.include_router(tickets_router)
+app.include_router(orders_router)
 app.include_router(calls_router)
 app.include_router(voice_router)
+app.include_router(tts_router)
 app.include_router(transcripts_router)
 app.include_router(recordings_router)
 app.include_router(admin_router)

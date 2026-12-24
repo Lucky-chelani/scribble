@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     twilio_voice_en: str = "Polly.Aditi"
     public_base_url: str = "https://sunosewaai-backend.onrender.com"
 
+    # Backend-managed Neural TTS Audio (edge-tts — free, no API key required)
+    tts_enabled: bool = True
+    tts_voice_hi: str = "hi-IN-SwaraNeural"
+    tts_voice_en: str = "en-IN-NeerjaNeural"
+    tts_rate: str = "+0%"
+
     # Optional bootstrap admin email (auto-promoted on signup)
     initial_admin_email: str | None = None
 

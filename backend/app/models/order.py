@@ -30,6 +30,19 @@ class OrderRecord(Base):
         String(30), nullable=False, default="confirmed", server_default="confirmed"
     )
     items_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shipping_status: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+        default="processing",
+        server_default="processing",
+    )
+    tracking_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    courier_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    estimated_delivery: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    shipping_address_masked: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

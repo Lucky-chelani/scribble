@@ -32,6 +32,7 @@ class TicketRepository:
         user_id: UUID,
         original_query: str,
         category: str | None,
+        order_id: str | None = None,
     ) -> Ticket:
         ticket_number = self._next_ticket_number(db)
         ticket = Ticket(
@@ -39,6 +40,7 @@ class TicketRepository:
             user_id=user_id,
             original_query=original_query,
             category=category,
+            order_id=order_id.strip().upper() if order_id else None,
             status=TicketStatus.OPEN,
         )
         db.add(ticket)
@@ -71,6 +73,7 @@ class TicketRepository:
         link_expires_at: datetime,
         consent_at: datetime,
         consent_version: str,
+        order_id: str | None = None,
     ) -> Ticket:
         ticket_number = self._next_ticket_number(db)
         ticket = Ticket(
@@ -78,6 +81,7 @@ class TicketRepository:
             user_id=None,
             original_query=original_query,
             category=category,
+            order_id=order_id.strip().upper() if order_id else None,
             guest_name=guest_name,
             guest_email=guest_email,
             guest_phone=guest_phone,

@@ -21,6 +21,7 @@ from app.models.user import User, UserRole
 from app.repositories.call_repository import CallRepository
 from app.repositories.ticket_repository import TicketRepository
 from app.schemas.admin import (
+    AdminTicketAssignRequest,
     AdminTicketDetailResponse,
     AdminTicketListResponse,
     AdminTicketUpdate,
@@ -38,7 +39,14 @@ from app.schemas.admin import (
     TicketEventResponse,
 )
 from app.schemas.call import CallResponse
+from app.schemas.order import AdminOrderUpdate, SeedOrdersResponse
 from app.schemas.ticket import TicketResponse
+from app.services.order_service import (
+    enrich_ticket_dict,
+    get_payment_for_order,
+    seed_orders_for_existing_users,
+    serialize_order,
+)
 from app.services.rag_service import RAGService
 from app.services.telephony_service import TelephonyDialError, TelephonyService
 
@@ -71,6 +79,7 @@ def admin_list_tickets(
     status_filter: str | None = Query(default=None, alias="status"),
     category: str | None = Query(default=None),
     assigned_to: UUID | None = Query(default=None),
+    order_id: str | None = Query(default=None),
     sort_by: Literal["created_at", "updated_at", "status"] = Query(default="created_at"),
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
     limit: int = Query(default=20, ge=1, le=100),
@@ -87,6 +96,7 @@ def admin_list_tickets(
                 Ticket.original_query.ilike(term),
                 Ticket.guest_email.ilike(term),
                 Ticket.guest_name.ilike(term),
+                Ticket.order_id.ilike(term),
             )
         )
     if status_filter:
@@ -95,6 +105,8 @@ def admin_list_tickets(
         filters.append(Ticket.category == category.strip().lower())
     if assigned_to:
         filters.append(Ticket.assigned_to == assigned_to)
+    if order_id and order_id.strip():
+        filters.append(Ticket.order_id == order_id.strip().upper())
 
     count_stmt = select(func.count()).select_from(Ticket)
     if filters:
@@ -111,7 +123,7 @@ def admin_list_tickets(
     items = list(db.scalars(stmt).all())
 
     return {
-        "items": items,
+        "items": [enrich_ticket_dict(db, t) for t in items],
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -141,7 +153,7 @@ def admin_get_ticket_detail(
     )
 
     return AdminTicketDetailResponse(
-        ticket=TicketResponse.model_validate(ticket),
+        ticket=TicketResponse.model_validate(enrich_ticket_dict(db, ticket)),
         guest_name=ticket.guest_name,
         guest_email=ticket.guest_email,
         guest_phone=ticket.guest_phone,
@@ -164,6 +176,7 @@ def admin_update_ticket(
     if (
         payload.status is None
         and payload.assigned_to is None
+        and not payload.unassign
         and payload.category is None
         and payload.note is None
     ):
@@ -172,7 +185,12 @@ def admin_update_ticket(
             detail="At least one field must be provided to update the ticket",
         )
 
-    if payload.assigned_to is not None:
+    event_note = payload.note.strip() if payload.note else None
+    if payload.unassign:
+        ticket.assigned_to = None
+        if not event_note:
+            event_note = "Ticket unassigned"
+    elif payload.assigned_to is not None:
         assignee = db.get(User, payload.assigned_to)
         if assignee is None:
             raise HTTPException(
@@ -180,6 +198,8 @@ def admin_update_ticket(
                 detail="Assigned user not found",
             )
         ticket.assigned_to = payload.assigned_to
+        if not event_note:
+            event_note = f"Assigned to {assignee.name or assignee.email}"
 
     if payload.category is not None:
         ticket.category = payload.category.strip().lower() or None
@@ -190,7 +210,7 @@ def admin_update_ticket(
     event_type = (
         "status_changed"
         if payload.status and payload.status != old_status
-        else ("assigned" if payload.assigned_to is not None else "updated")
+        else ("assigned" if (payload.assigned_to is not None or payload.unassign) else "updated")
     )
     db.add(
         TicketEvent(
@@ -200,12 +220,49 @@ def admin_update_ticket(
             event_type=event_type,
             from_status=old_status,
             to_status=new_status,
-            note=payload.note.strip() if payload.note else None,
+            note=event_note,
         )
     )
     db.commit()
     db.refresh(ticket)
-    return ticket
+    return enrich_ticket_dict(db, ticket)
+
+
+@router.patch("/tickets/{ticket_id}/assign", response_model=TicketResponse)
+def admin_assign_ticket(
+    ticket_id: str,
+    payload: AdminTicketAssignRequest,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    ticket = _resolve_ticket(db, ticket_id)
+    if payload.assigned_to is None:
+        ticket.assigned_to = None
+        note = payload.note.strip() if payload.note else "Ticket unassigned"
+    else:
+        assignee = db.get(User, payload.assigned_to)
+        if assignee is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Staff member not found",
+            )
+        ticket.assigned_to = assignee.id
+        note = payload.note.strip() if payload.note else f"Assigned to {assignee.name or assignee.email}"
+
+    db.add(
+        TicketEvent(
+            ticket_id=ticket.id,
+            actor_id=current_user.id,
+            actor_type=current_user.role,
+            event_type="assigned",
+            from_status=ticket.status,
+            to_status=ticket.status,
+            note=note,
+        )
+    )
+    db.commit()
+    db.refresh(ticket)
+    return enrich_ticket_dict(db, ticket)
 
 
 @router.get("/analytics/overview", response_model=AnalyticsOverviewResponse)
@@ -437,14 +494,37 @@ def admin_create_payment(
 
 @router.get("/orders", response_model=list[OrderRecordResponse])
 def admin_list_orders(
+    q: str | None = Query(default=None),
+    user_id: UUID | None = Query(default=None),
+    order_state: str | None = Query(default=None),
+    shipping_status: str | None = Query(default=None),
     current_user: User = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
-    return list(
-        db.scalars(
-            select(OrderRecord).order_by(OrderRecord.created_at.desc())
-        ).all()
-    )
+    filters = []
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        filters.append(
+            or_(
+                OrderRecord.order_id.ilike(term),
+                OrderRecord.transaction_id.ilike(term),
+                OrderRecord.customer_email.ilike(term),
+                OrderRecord.items_summary.ilike(term),
+                OrderRecord.tracking_number.ilike(term),
+            )
+        )
+    if user_id is not None:
+        filters.append(OrderRecord.user_id == user_id)
+    if order_state:
+        filters.append(OrderRecord.order_state == order_state.strip().lower())
+    if shipping_status:
+        filters.append(OrderRecord.shipping_status == shipping_status.strip().lower())
+
+    stmt = select(OrderRecord)
+    if filters:
+        stmt = stmt.where(*filters)
+    orders = list(db.scalars(stmt.order_by(OrderRecord.created_at.desc())).all())
+    return [serialize_order(db, o, include_ticket_count=True) for o in orders]
 
 
 @router.post(
@@ -475,11 +555,68 @@ def admin_create_order(
         amount=Decimal(str(payload.amount)),
         order_state=payload.order_state,
         items_summary=payload.items_summary,
+        description=payload.description,
+        shipping_status=payload.shipping_status,
+        tracking_number=payload.tracking_number,
+        courier_name=payload.courier_name,
+        estimated_delivery=payload.estimated_delivery,
+        shipping_address_masked=payload.shipping_address_masked,
     )
     db.add(rec)
     db.commit()
     db.refresh(rec)
-    return rec
+    return serialize_order(db, rec, include_ticket_count=True)
+
+
+@router.patch("/orders/{order_id}", response_model=OrderRecordResponse)
+def admin_update_order(
+    order_id: str,
+    payload: AdminOrderUpdate,
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    clean_id = order_id.strip().upper()
+    order = db.scalar(select(OrderRecord).where(OrderRecord.order_id == clean_id))
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    for field in (
+        "order_state",
+        "shipping_status",
+        "tracking_number",
+        "courier_name",
+        "estimated_delivery",
+        "shipping_address_masked",
+        "items_summary",
+        "description",
+    ):
+        val = getattr(payload, field)
+        if val is not None:
+            setattr(order, field, val)
+
+    if payload.payment_status is not None or payload.refund_eta is not None:
+        pay = get_payment_for_order(db, order)
+        if pay is not None:
+            if payload.payment_status is not None:
+                pay.status = payload.payment_status
+            if payload.refund_eta is not None:
+                pay.refund_eta = payload.refund_eta
+
+    db.commit()
+    db.refresh(order)
+    return serialize_order(db, order, include_ticket_count=True)
+
+
+@router.post("/orders/seed-for-users", response_model=SeedOrdersResponse)
+def admin_seed_orders_for_users(
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Idempotently creates realistic sample orders & payments for every existing user in the database."""
+    return seed_orders_for_existing_users(db)
 
 
 @router.get("/users", response_model=AdminUserListResponse)
