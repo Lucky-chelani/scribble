@@ -279,10 +279,14 @@ def build_service_status() -> dict:
         "status": "ok",
         "gemini_configured": bool(settings.gemini_api_key),
         "gemini_model": settings.gemini_model,
+        "deepseek_configured": bool(settings.deepseek_api_key),
+        "deepseek_model": settings.deepseek_model,
         "twilio_configured": telephony_service.is_twilio_configured(),
         "twilio_has_account_sid": bool(settings.twilio_account_sid),
         "twilio_has_auth_token": bool(settings.twilio_auth_token),
         "twilio_has_phone_number": bool(settings.twilio_phone_number),
+        "twilio_voice_hi": settings.twilio_voice_hi,
+        "twilio_voice_en": settings.twilio_voice_en,
         "storage_configured": bool(
             settings.s3_bucket
             and settings.s3_access_key_id

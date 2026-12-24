@@ -28,9 +28,14 @@ class Settings(BaseSettings):
     default_model_version: str = "gemini-2.5-flash"
     default_prompt_version: str = "v1.0"
 
-    # Gemini AI
+    # Gemini AI (Primary LLM)
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
+
+    # DeepSeek AI (Optional Secondary Fallback LLM — OpenAI-compatible)
+    deepseek_api_key: str | None = None
+    deepseek_model: str = "deepseek-chat"
+    deepseek_base_url: str = "https://api.deepseek.com"
 
     # Twilio Voice Telephony
     auto_outbound_call_on_ticket: bool = True
@@ -38,6 +43,8 @@ class Settings(BaseSettings):
     twilio_api_key_sid: str | None = None
     twilio_auth_token: str | None = None
     twilio_phone_number: str | None = None
+    twilio_voice_hi: str = "Polly.Aditi"
+    twilio_voice_en: str = "Polly.Aditi"
     public_base_url: str = "https://sunosewaai-backend.onrender.com"
 
     # Optional bootstrap admin email (auto-promoted on signup)

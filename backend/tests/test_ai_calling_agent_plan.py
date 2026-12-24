@@ -652,6 +652,7 @@ def test_word_order_does_not_create_fake_order_and_failed_payment_creates_no_ord
     from app.services.rag_service import extract_order_id, extract_transaction_id
 
     monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "deepseek_api_key", None)
 
     # Pure unit checks on ID extraction
     assert extract_order_id("My order did not arrive") is None
@@ -724,6 +725,7 @@ def test_spoken_spaced_ids_hindi_answers_no_handling_and_localized_greeting(
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "deepseek_api_key", None)
 
     t_resp = client.post(
         "/api/public/tickets",
@@ -969,6 +971,7 @@ def test_gemini_native_tool_calling_and_category_aware_greeting(
 
     # 1. Category-aware fallback greeting: technical issue must NOT ask for TXN-1001
     monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "deepseek_api_key", None)
     tech_ticket = client.post(
         "/api/public/tickets",
         json={
@@ -1055,3 +1058,92 @@ def test_gemini_native_tool_calling_and_category_aware_greeting(
     assert [t["tool_name"] for t in body["tools_executed"]] == ["check_payment"]
     assert body["tools_executed"][0]["result"]["transaction_id"] == "TXN-202417"
     assert "ORD-202417" in body["reply_text"]
+
+
+def test_deepseek_fallback_when_gemini_fails_and_twilio_voice(
+    client, db_session, monkeypatch
+):
+    from app.core.config import settings
+    from app.services.rag_service import RAGService
+
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini")
+    monkeypatch.setattr(settings, "deepseek_api_key", "fake-deepseek")
+    monkeypatch.setattr(settings, "twilio_voice_hi", "Polly.Aditi")
+    monkeypatch.setattr(settings, "twilio_voice_en", "Polly.Aditi")
+
+    # Gemini fails (simulates timeout/429), DeepSeek takes over cleanly with tool calling
+    monkeypatch.setattr(RAGService, "_call_gemini_api", lambda self, **kwargs: None)
+    ds_responses = iter(
+        [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "check_payment",
+                                        "arguments": '{"transaction_id": "TXN-5555"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "DeepSeek checked TXN-5555 and confirmed your order ORD-5555.",
+                        }
+                    }
+                ]
+            },
+        ]
+    )
+    monkeypatch.setattr(RAGService, "_call_deepseek_api", lambda self, **kwargs: next(ds_responses))
+
+    ticket = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": "Payment deducted for TXN-5555",
+            "category": "payment",
+            "guest_name": "Kiran",
+            "auto_call": False,
+        },
+    ).json()
+    link_key = ticket["link_key"]
+    call_id = client.post(
+        f"/api/public/tickets/{ticket['ticket_number']}/calls",
+        headers={"X-Ticket-Key": link_key},
+    ).json()["id"]
+
+    turn = client.post(
+        f"/api/calls/{call_id}/converse",
+        headers={"X-Ticket-Key": link_key},
+        json={"customer_text": "Please check TXN-5555", "language": "en"},
+    )
+    assert turn.status_code == 200, turn.text
+    body = turn.json()
+    assert body["reply_source"] == "deepseek"
+    assert [t["tool_name"] for t in body["tools_executed"]] == ["check_payment"]
+    assert "ORD-5555" in body["reply_text"]
+
+    # Check /api/public/status exposes deepseek_configured and Twilio voice names safely
+    st = client.get("/api/public/status").json()
+    assert st["deepseek_configured"] is True
+    assert st["twilio_voice_hi"] == "Polly.Aditi"
+    assert "fake-deepseek" not in str(st)
+
+    # Check Twilio TwiML <Say> includes voice="Polly.Aditi"
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "deepseek_api_key", None)
+    tw = client.post(f"/api/telephony/twilio/voice?call_id={call_id}")
+    assert tw.status_code == 200
+    assert 'voice="Polly.Aditi"' in tw.text

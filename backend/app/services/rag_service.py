@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import re
@@ -1005,6 +1006,208 @@ class RAGService:
 
         return None, executed_tools, should_end
 
+    def _openai_tool_declarations(self) -> list[dict[str, Any]]:
+        """Convert Gemini function declarations into OpenAI/DeepSeek compatible tool schemas."""
+        def _lowercase_types(node: Any) -> Any:
+            if isinstance(node, dict):
+                return {
+                    k: (v.lower() if k == "type" and isinstance(v, str) else _lowercase_types(v))
+                    for k, v in node.items()
+                }
+            if isinstance(node, list):
+                return [_lowercase_types(item) for item in node]
+            return node
+
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": decl["name"],
+                    "description": decl["description"],
+                    "parameters": _lowercase_types(decl["parameters"]),
+                },
+            }
+            for decl in _GEMINI_TOOL_DECLARATIONS
+        ]
+
+    def _call_deepseek_api(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        include_tools: bool = False,
+        temperature: float = 0.45,
+        max_tokens: int = 320,
+        timeout: float = 15.0,
+    ) -> dict[str, Any] | None:
+        if not settings.deepseek_api_key:
+            return None
+
+        payload: dict[str, Any] = {
+            "model": settings.deepseek_model,
+            "messages": [{"role": "system", "content": system_prompt}, *messages],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if include_tools:
+            payload["tools"] = self._openai_tool_declarations()
+
+        url = f"{settings.deepseek_base_url.rstrip('/')}/chat/completions"
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {settings.deepseek_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            if resp.status_code != 200:
+                logger.warning(
+                    "DeepSeek API returned %s for model %s: %s",
+                    resp.status_code,
+                    settings.deepseek_model,
+                    resp.text[:300],
+                )
+                return None
+            return resp.json()
+        except Exception as exc:
+            logger.warning(
+                "DeepSeek API call failed for model %s: %s: %s",
+                settings.deepseek_model,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
+    def _generate_deepseek_greeting(
+        self,
+        *,
+        cust_name: str,
+        ticket: Ticket,
+        rag_chunks: list[dict[str, Any]],
+        reply_mode: str,
+    ) -> str | None:
+        system_prompt = self._build_system_prompt(
+            ticket=ticket,
+            rag_chunks=rag_chunks,
+            reply_mode=reply_mode,
+        )
+        opening_instruction = (
+            f"Start the voice call right now with customer '{cust_name}'. "
+            f"Briefly mention this call is recorded for quality and support, acknowledge their specific ticket "
+            f"({ticket.ticket_number}, category '{ticket.category or 'general'}', query: '{ticket.original_query}'), "
+            "and ask ONE natural, relevant follow-up question tailored to their actual issue. "
+            "Only ask for a Transaction ID or Order ID if the ticket is actually about a payment or order. "
+            "Keep it warm, natural, and concise (2-3 short spoken sentences)."
+        )
+        data = self._call_deepseek_api(
+            system_prompt=system_prompt,
+            messages=[{"role": "user", "content": opening_instruction}],
+            include_tools=False,
+            temperature=0.5,
+            max_tokens=220,
+            timeout=12.0,
+        )
+        if not data:
+            return None
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        content = (choices[0].get("message") or {}).get("content")
+        return content.strip() if isinstance(content, str) and content.strip() else None
+
+    def _run_deepseek_agent_loop(
+        self,
+        db: Session,
+        *,
+        call: Call,
+        ticket: Ticket,
+        rag_chunks: list[dict[str, Any]],
+        history: list[dict[str, str]],
+        customer_text: str,
+        reply_mode: str,
+    ) -> tuple[str | None, list[dict[str, Any]], bool]:
+        """Secondary multi-turn DeepSeek agent with OpenAI-compatible native tool calling."""
+        system_prompt = self._build_system_prompt(
+            ticket=ticket,
+            rag_chunks=rag_chunks,
+            reply_mode=reply_mode,
+            call=call,
+        )
+        messages: list[dict[str, Any]] = []
+        for turn in history[-12:]:
+            role = "assistant" if turn["speaker"] == "agent" else "user"
+            text = (turn.get("text") or "").strip()
+            if text:
+                messages.append({"role": role, "content": text})
+        if customer_text.strip():
+            messages.append({"role": "user", "content": customer_text.strip()})
+
+        executed_tools: list[dict[str, Any]] = []
+        should_end = False
+
+        for _ in range(4):
+            data = self._call_deepseek_api(
+                system_prompt=system_prompt,
+                messages=messages,
+                include_tools=True,
+                temperature=0.45,
+                max_tokens=320,
+                timeout=15.0,
+            )
+            if not data:
+                return None, executed_tools, should_end
+
+            choices = data.get("choices") or []
+            if not choices:
+                return None, executed_tools, should_end
+
+            msg = choices[0].get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                content = msg.get("content")
+                reply = content.strip() if isinstance(content, str) and content.strip() else None
+                return reply, executed_tools, should_end
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                t_name = str(fn.get("name") or "").strip()
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    t_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    t_args = {}
+
+                try:
+                    t_log = self.voice_service.execute_tool(
+                        db, call, ticket, t_name, t_args
+                    )
+                    t_result: dict[str, Any] = t_log.result
+                    executed_tools.append(
+                        {"tool_name": t_log.tool_name, "result": t_result}
+                    )
+                    if t_name in {"escalate_ticket", "create_resolution"}:
+                        self._finalize_call_from_tool(db, call, ticket, t_name, t_args)
+                        should_end = True
+                except Exception as exc:
+                    t_result = {"error": str(exc)}
+                    executed_tools.append(
+                        {"tool_name": t_name, "result": t_result}
+                    )
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", t_name),
+                        "content": json.dumps(t_result, default=str),
+                    }
+                )
+
+        return None, executed_tools, should_end
+
     def converse_turn(
         self,
         db: Session,
@@ -1059,6 +1262,15 @@ class RAGService:
                 )
                 if greeting:
                     reply_source = "gemini"
+            if not greeting and settings.deepseek_api_key:
+                greeting = self._generate_deepseek_greeting(
+                    cust_name=cust_name,
+                    ticket=ticket,
+                    rag_chunks=rag_chunks,
+                    reply_mode=reply_mode,
+                )
+                if greeting:
+                    reply_source = "deepseek"
             if not greeting:
                 greeting = self._build_greeting(cust_name, ticket, reply_mode)
 
@@ -1116,9 +1328,15 @@ class RAGService:
                 "reply_source": "safety_guard",
             }
 
-        # PRIMARY PATH: Real Gemini 2.5 Flash agent with native tool calling!
+        # PRIMARY: Gemini 2.5 Flash | SECONDARY FALLBACK: DeepSeek (native tool calling on both)
+        providers: list[tuple[str, Any]] = []
         if settings.gemini_api_key:
-            llm_reply, agent_tools, agent_end = self._run_gemini_agent_loop(
+            providers.append(("gemini", self._run_gemini_agent_loop))
+        if settings.deepseek_api_key:
+            providers.append(("deepseek", self._run_deepseek_agent_loop))
+
+        for source_name, runner in providers:
+            llm_reply, agent_tools, agent_end = runner(
                 db,
                 call=call,
                 ticket=ticket,
@@ -1143,9 +1361,9 @@ class RAGService:
                     "tools_executed": executed_tools,
                     "rag_context": rag_chunks,
                     "should_end_call": agent_end,
-                    "reply_source": "gemini",
+                    "reply_source": source_name,
                 }
-            # If Gemini executed tools but returned empty text, reply from those exact tool results
+            # If this provider executed tools but returned empty text, reply from those exact tool results
             if agent_tools:
                 reply_text = self._build_builtin_rag_reply(
                     ticket=ticket,
