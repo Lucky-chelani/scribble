@@ -959,3 +959,99 @@ def test_admin_role_management_and_bootstrap_admin(client, db_session, monkeypat
         json={"role": "customer"},
     )
     assert demote_r.status_code == 409
+
+
+def test_gemini_native_tool_calling_and_category_aware_greeting(
+    client, db_session, monkeypatch
+):
+    from app.core.config import settings
+    from app.services.rag_service import RAGService
+
+    # 1. Category-aware fallback greeting: technical issue must NOT ask for TXN-1001
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+    tech_ticket = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": "mera app kaam nhi krta response late hai",
+            "category": "technical issue",
+            "guest_name": "Lucky",
+            "auto_call": False,
+        },
+    ).json()
+    tech_key = tech_ticket["link_key"]
+    tech_call = client.post(
+        f"/api/public/tickets/{tech_ticket['ticket_number']}/calls",
+        headers={"X-Ticket-Key": tech_key},
+    ).json()["id"]
+    greet = client.post(
+        f"/api/calls/{tech_call}/converse",
+        headers={"X-Ticket-Key": tech_key},
+        json={"customer_text": "__start__", "language": "hi-IN"},
+    )
+    assert greet.status_code == 200, greet.text
+    assert "TXN-1001" not in greet.json()["reply_text"]
+    assert greet.json()["reply_source"] == "fallback"
+
+    # 2. Native Gemini function calling executes real backend tools & returns reply_source='gemini'
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-key-for-mock")
+    pay_ticket = client.post(
+        "/api/public/tickets",
+        json={
+            "original_query": "where is my order",
+            "category": "order",
+            "guest_name": "Ankit",
+            "auto_call": False,
+        },
+    ).json()
+    pay_key = pay_ticket["link_key"]
+    pay_call = client.post(
+        f"/api/public/tickets/{pay_ticket['ticket_number']}/calls",
+        headers={"X-Ticket-Key": pay_key},
+    ).json()["id"]
+
+    responses = iter(
+        [
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "name": "check_payment",
+                                        "args": {"transaction_id": "TXN-202417"},
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "मैंने आपका पेमेंट चेक कर लिया है—TXN-202417 सफल है और ऑर्डर ORD-202417 कन्फर्म हो गया है।"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        ]
+    )
+    monkeypatch.setattr(RAGService, "_call_gemini_api", lambda self, **kwargs: next(responses))
+
+    turn = client.post(
+        f"/api/calls/{pay_call}/converse",
+        headers={"X-Ticket-Key": pay_key},
+        json={"customer_text": "ट्रांजैक्शन आईडी है टक्सन 202417", "language": "hi-IN"},
+    )
+    assert turn.status_code == 200, turn.text
+    body = turn.json()
+    assert body["reply_source"] == "gemini"
+    assert [t["tool_name"] for t in body["tools_executed"]] == ["check_payment"]
+    assert body["tools_executed"][0]["result"]["transaction_id"] == "TXN-202417"
+    assert "ORD-202417" in body["reply_text"]

@@ -117,3 +117,4 @@ class ConverseTurnResponse(BaseModel):
     tools_executed: list[dict[str, Any]]
     rag_context: list[dict[str, Any]]
     should_end_call: bool
+    reply_source: str | None = None

@@ -1,3 +1,4 @@
+import logging
 import math
 import re
 from collections import Counter
@@ -17,6 +18,8 @@ from app.models.ticket import Ticket
 from app.models.transcript import Transcript, TranscriptSegment
 from app.schemas.voice import CallAnalysisCreate
 from app.services.voice_service import STARTER_INSTRUCTIONS, VoiceService
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_KNOWLEDGE_CHUNKS = [
     {
@@ -70,9 +73,122 @@ DEFAULT_KNOWLEDGE_CHUNKS = [
         "content": (
             "Immediately hand over the ticket to a human specialist using escalate_ticket when: "
             "1. The customer asks to speak with a person, human agent, or supervisor at any step. "
-            "2. A question or tool fails 3 times. "
-            "3. The issue is outside payments and orders."
+            "2. A question or tool fails 2 times. "
+            "3. The issue needs engineering investigation, manual billing override, or is outside payments and orders."
         ),
+    },
+    {
+        "title": "SOP-06: Technical & App Issues (Slowness, Lag, Crashes, Login)",
+        "category": "technical issue",
+        "keywords": "app, slow, lag, response late, not working, crash, freeze, loading, bug, error, login, otp, screen, network, technical, ऐप, धीमा, लेट, काम नहीं कर रहा",
+        "content": (
+            "When a customer reports the app is slow, unresponsive, crashing, or failing to load: "
+            "1. Do NOT ask for a Transaction ID or Order ID. "
+            "2. Empathize briefly and ask which screen or action is slow (for example, opening the app, checkout, or tracking) and whether it happens on both Wi-Fi and mobile data. "
+            "3. Suggest quick checks one step at a time: force-close and reopen the app, check for the latest app update, clear app cache, or switch between Wi-Fi and mobile data. "
+            "4. Save helpful details (device, app screen, network) with update_ticket so engineering has full context. "
+            "5. If the issue keeps happening after troubleshooting or the customer asks for a specialist, use escalate_ticket to hand over to the technical team."
+        ),
+    },
+]
+
+_GEMINI_TOOL_DECLARATIONS = [
+    {
+        "name": "check_payment",
+        "description": (
+            "Verify a customer's payment status in the database using their Transaction ID "
+            "(for example TXN-1001 or TXN-202417). If paid, this automatically syncs and confirms the linked order. "
+            "Must contain at least one digit. Call immediately once the customer shares a Transaction ID."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "transaction_id": {
+                    "type": "STRING",
+                    "description": "Normalized Transaction ID with digits, e.g. TXN-1001 or TXN-202417.",
+                }
+            },
+            "required": ["transaction_id"],
+        },
+    },
+    {
+        "name": "get_order_status",
+        "description": (
+            "Check an order's current status (confirmed, processing, or not_created) in the database using either "
+            "order_id (e.g. ORD-1001) or transaction_id (e.g. TXN-1001). Call immediately once the customer gives an Order ID."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "order_id": {
+                    "type": "STRING",
+                    "description": "Normalized Order ID with digits, e.g. ORD-1001.",
+                },
+                "transaction_id": {
+                    "type": "STRING",
+                    "description": "Normalized Transaction ID with digits, e.g. TXN-1001.",
+                },
+            },
+        },
+    },
+    {
+        "name": "update_ticket",
+        "description": (
+            "Add a helpful note (such as device, app screen, error message, or ID mentioned) or update the ticket category. "
+            "Cannot close or change ticket status."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "note": {
+                    "type": "STRING",
+                    "description": "Concise internal note describing what the customer reported.",
+                },
+                "category": {
+                    "type": "STRING",
+                    "description": "Optional corrected category like payment, order, technical issue, or account.",
+                },
+            },
+        },
+    },
+    {
+        "name": "create_resolution",
+        "description": (
+            "Mark the ticket as resolved and end the call. ONLY call this AFTER check_payment or get_order_status "
+            "already succeeded in this call AND the customer explicitly confirms their issue is resolved."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "solution_summary": {
+                    "type": "STRING",
+                    "description": "Short summary of how the ticket was resolved.",
+                },
+                "customer_confirmed": {
+                    "type": "BOOLEAN",
+                    "description": "Must be true — only call after customer confirms.",
+                },
+            },
+            "required": ["solution_summary", "customer_confirmed"],
+        },
+    },
+    {
+        "name": "escalate_ticket",
+        "description": (
+            "Hand over the ticket to a human specialist and end the call. Call immediately when the customer asks "
+            "to speak to a human/agent/manager, when an issue needs technical/engineering or manual billing review, "
+            "or when you cannot safely resolve the problem."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "reason": {
+                    "type": "STRING",
+                    "description": "Clear reason for handing over to a human specialist.",
+                }
+            },
+            "required": ["reason"],
+        },
     },
 ]
 
@@ -349,19 +465,23 @@ class RAGService:
         self.voice_service = VoiceService()
 
     def ensure_seeded(self, db: Session) -> None:
-        count = db.scalar(select(func.count()).select_from(KnowledgeChunk)) or 0
-        if count > 0:
-            return
+        existing_titles = set(
+            db.scalars(select(KnowledgeChunk.title)).all()
+        )
+        added = False
         for item in DEFAULT_KNOWLEDGE_CHUNKS:
-            db.add(
-                KnowledgeChunk(
-                    title=item["title"],
-                    category=item["category"],
-                    keywords=item["keywords"],
-                    content=item["content"],
+            if item["title"] not in existing_titles:
+                db.add(
+                    KnowledgeChunk(
+                        title=item["title"],
+                        category=item["category"],
+                        keywords=item["keywords"],
+                        content=item["content"],
+                    )
                 )
-            )
-        db.commit()
+                added = True
+        if added:
+            db.commit()
 
     def add_chunk(
         self,
@@ -516,6 +636,123 @@ class RAGService:
         )
         return [{"speaker": s.speaker, "text": s.text} for s in segments]
 
+    def _build_system_prompt(
+        self,
+        *,
+        ticket: Ticket,
+        rag_chunks: list[dict[str, Any]],
+        reply_mode: str,
+        tool_results: list[dict[str, Any]] | None = None,
+        call: Call | None = None,
+    ) -> str:
+        rag_context = "\n".join(
+            f"- [{c['title']}]: {c['content']}" for c in rag_chunks
+        )
+        lang_hint = (
+            "Respond naturally in warm conversational Hindi (Devanagari script). Use simple, spoken words — avoid stiff textbook Hindi."
+            if reply_mode == "hi"
+            else "Respond naturally in warm conversational Hinglish (Hindi written in English script)."
+            if reply_mode == "hinglish"
+            else "Respond naturally in warm, clear, conversational English."
+        )
+        extra_tools = ""
+        if tool_results:
+            extra_tools = "\nRecent Tool Results:\n" + "\n".join(
+                f"- {t['tool_name']}: {t['result']}" for t in tool_results
+            )
+        step_line = f"\n- Call Step: {call.current_step}" if call else ""
+        return (
+            f"{STARTER_INSTRUCTIONS}\n\n"
+            f"Language instruction: {lang_hint}\n\n"
+            f"Current Ticket Context:\n"
+            f"- Ticket Number: {ticket.ticket_number}\n"
+            f"- Customer Name: {ticket.guest_name or 'Customer'}\n"
+            f"- Category: {ticket.category or 'general'}\n"
+            f"- Original Query: {ticket.original_query}\n"
+            f"- Ticket Status: {ticket.status}{step_line}\n\n"
+            f"Relevant Support SOPs (RAG Knowledge Base):\n{rag_context}\n"
+            f"{extra_tools}"
+        )
+
+    def _build_gemini_contents(
+        self,
+        history: list[dict[str, str]],
+        customer_text: str,
+    ) -> list[dict[str, Any]]:
+        contents: list[dict[str, Any]] = []
+        for turn in history[-12:]:
+            role = "model" if turn["speaker"] == "agent" else "user"
+            text = (turn.get("text") or "").strip()
+            if not text:
+                continue
+            # Merge adjacent same-role turns so Gemini always sees alternating roles
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].append({"text": text})
+            else:
+                contents.append({"role": role, "parts": [{"text": text}]})
+
+        clean_current = (customer_text or "").strip()
+        if clean_current:
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"].append({"text": clean_current})
+            else:
+                contents.append({"role": "user", "parts": [{"text": clean_current}]})
+        return contents
+
+    def _call_gemini_api(
+        self,
+        *,
+        system_prompt: str,
+        contents: list[dict[str, Any]],
+        include_tools: bool = False,
+        temperature: float = 0.45,
+        max_output_tokens: int = 320,
+        timeout: float = 15.0,
+    ) -> dict[str, Any] | None:
+        if not settings.gemini_api_key:
+            return None
+
+        payload: dict[str, Any] = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max_output_tokens,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+        if include_tools:
+            payload["tools"] = [{"function_declarations": _GEMINI_TOOL_DECLARATIONS}]
+
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{settings.gemini_model}:generateContent"
+        )
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(
+                    url,
+                    params={"key": settings.gemini_api_key},
+                    json=payload,
+                )
+            if resp.status_code != 200:
+                logger.warning(
+                    "Gemini API returned %s for model %s: %s",
+                    resp.status_code,
+                    settings.gemini_model,
+                    resp.text[:300],
+                )
+                return None
+            return resp.json()
+        except Exception as exc:
+            logger.warning(
+                "Gemini API call failed for model %s: %s: %s",
+                settings.gemini_model,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
     def _call_gemini_llm(
         self,
         *,
@@ -526,85 +763,247 @@ class RAGService:
         customer_text: str,
         reply_mode: str = "en",
     ) -> str | None:
-        if not settings.gemini_api_key:
+        system_prompt = self._build_system_prompt(
+            ticket=ticket,
+            rag_chunks=rag_chunks,
+            reply_mode=reply_mode,
+            tool_results=tool_results,
+        )
+        contents = self._build_gemini_contents(history, customer_text)
+        data = self._call_gemini_api(
+            system_prompt=system_prompt,
+            contents=contents,
+            include_tools=False,
+        )
+        if not data:
             return None
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = candidates[0].get("content", {}).get("parts") or []
+        text_parts = [p["text"].strip() for p in parts if isinstance(p, dict) and p.get("text")]
+        return " ".join(text_parts).strip() or None
 
-        rag_context = "\n".join(
-            f"- [{c['title']}]: {c['content']}" for c in rag_chunks
+    def _generate_gemini_greeting(
+        self,
+        *,
+        cust_name: str,
+        ticket: Ticket,
+        rag_chunks: list[dict[str, Any]],
+        reply_mode: str,
+    ) -> str | None:
+        system_prompt = self._build_system_prompt(
+            ticket=ticket,
+            rag_chunks=rag_chunks,
+            reply_mode=reply_mode,
         )
-        tools_context = (
-            "\n".join(f"- Tool {t['tool_name']}: {t['result']}" for t in tool_results)
-            if tool_results
-            else "No new tool executed on this turn."
+        opening_instruction = (
+            f"Start the voice call right now with customer '{cust_name}'. "
+            f"Briefly mention this call is recorded for quality and support, acknowledge their specific ticket "
+            f"({ticket.ticket_number}, category '{ticket.category or 'general'}', query: '{ticket.original_query}'), "
+            "and ask ONE natural, relevant follow-up question tailored to their actual issue. "
+            "Only ask for a Transaction ID or Order ID if the ticket is actually about a payment or order. "
+            "Keep it warm, natural, and concise (2-3 short spoken sentences)."
         )
-        lang_hint = (
-            "Respond in natural Hindi (Devanagari script)."
-            if reply_mode == "hi"
-            else "Respond in natural Hinglish (Hindi written in English script)."
-            if reply_mode == "hinglish"
-            else "Respond in clear, natural English."
+        data = self._call_gemini_api(
+            system_prompt=system_prompt,
+            contents=[{"role": "user", "parts": [{"text": opening_instruction}]}],
+            include_tools=False,
+            temperature=0.5,
+            max_output_tokens=220,
+            timeout=12.0,
         )
-        system_prompt = (
-            f"{STARTER_INSTRUCTIONS}\n"
-            f"Language instruction: {lang_hint}\n\n"
-            f"Ticket Context:\n"
-            f"- Ticket Number: {ticket.ticket_number}\n"
-            f"- Customer Name: {ticket.guest_name or 'Customer'}\n"
-            f"- Category: {ticket.category or 'payment'}\n"
-            f"- Original Query: {ticket.original_query}\n"
-            f"- Current Status: {ticket.status}\n\n"
-            f"Retrieved RAG Knowledge Base:\n{rag_context}\n\n"
-            f"Backend Tool Results on This Turn:\n{tools_context}\n"
-        )
+        if not data:
+            return None
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = candidates[0].get("content", {}).get("parts") or []
+        text_parts = [p["text"].strip() for p in parts if isinstance(p, dict) and p.get("text")]
+        return " ".join(text_parts).strip() or None
 
-        try:
-            convo_text = "\n".join(
-                f"{t['speaker']}: {t['text']}" for t in history[-8:]
-            )
-            prompt = (
-                f"{system_prompt}\n"
-                f"Conversation so far:\n{convo_text}\n"
-                f"customer: {customer_text}\n"
-                f"agent:"
-            )
-            with httpx.Client(timeout=12.0) as client:
-                resp = client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}",
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                    },
-                )
-                if resp.status_code == 200:
-                    candidates = resp.json().get("candidates", [])
-                    if candidates:
-                        return (
-                            candidates[0]["content"]["parts"][0]["text"].strip()
-                        )
-        except Exception:
-            pass
-
-        return None
+    def _is_payment_or_order_ticket(self, ticket: Ticket) -> bool:
+        blob = f"{ticket.category or ''} {ticket.original_query or ''}".lower()
+        return any(
+            kw in blob
+            for kw in ("payment", "txn", "transaction", "refund", "deduct", "debited", "order", "ord", "delivery", "dispatch", "पैसा", "ऑर्डर", "रिफंड", "पेमेंट", "भुगतान")
+        )
 
     def _build_greeting(self, cust_name: str, ticket: Ticket, reply_mode: str) -> str:
         query_preview = ticket.original_query[:90]
+        is_pay_ord = self._is_payment_or_order_ticket(ticket)
         if reply_mode == "hi":
+            follow_up = (
+                "कृपया अपना ट्रांज़ैक्शन आईडी, जैसे TXN-1001, या ऑर्डर आईडी बताएं ताकि मैं तुरंत जांच कर सकूँ।"
+                if is_pay_ord
+                else "क्या आप थोड़ा बता सकते हैं कि यह दिक्कत कब से आ रही है और किस स्क्रीन या स्टेप पर हो रही है?"
+            )
             return (
                 f"नमस्ते {cust_name}! मैं सुनोसेवा की AI सपोर्ट असिस्टेंट हूँ, और यह कॉल गुणवत्ता और सहायता के लिए रिकॉर्ड की जा रही है। "
-                f"मेरे पास आपका टिकट {ticket.ticket_number} है: '{query_preview}'। "
-                f"कृपया अपना ट्रांज़ैक्शन आईडी, जैसे TXN-1001, या ऑर्डर आईडी बताएं ताकि मैं तुरंत जांच कर सकूँ।"
+                f"मेरे पास आपका टिकट {ticket.ticket_number} है: '{query_preview}'। {follow_up}"
             )
         if reply_mode == "hinglish":
+            follow_up = (
+                "Kripya apna Transaction ID, jaise TXN-1001, ya Order ID batayein taaki main abhi check kar sakoon."
+                if is_pay_ord
+                else "Kya aap thoda bata sakte hain ki yeh problem kab se aa rahi hai aur kis screen par ho rahi hai?"
+            )
             return (
                 f"Namaste {cust_name}! Main SunoSewa ki AI support assistant hoon, aur yeh call quality aur support ke liye record ki ja rahi hai. "
-                f"Mere paas aapka ticket {ticket.ticket_number} hai: '{query_preview}'. "
-                f"Kripya apna Transaction ID, jaise TXN-1001, ya Order ID batayein taaki main abhi check kar sakoon."
+                f"Mere paas aapka ticket {ticket.ticket_number} hai: '{query_preview}'. {follow_up}"
             )
+        follow_up = (
+            "Could you please share your Transaction ID, such as TXN-1001, or Order ID so I can check it right away?"
+            if is_pay_ord
+            else "Could you tell me a bit more about what happens and when you first noticed it so I can help right away?"
+        )
         return (
             f"Hello {cust_name}! I am SunoSewa's AI support assistant, and this call is recorded for quality and support. "
-            f"I have your ticket {ticket.ticket_number} about '{query_preview}'. "
-            f"Could you please share your Transaction ID, such as TXN-1001, so I can check your payment and order status right away?"
+            f"I have your ticket {ticket.ticket_number} about '{query_preview}'. {follow_up}"
         )
+
+    def _finalize_call_from_tool(
+        self,
+        db: Session,
+        call: Call,
+        ticket: Ticket,
+        tool_name: str,
+        tool_args: dict[str, Any],
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        if tool_name == "escalate_ticket":
+            call.status = CallStatus.COMPLETED
+            call.ended_at = now
+            call.end_reason = "escalated_to_human"
+            db.commit()
+            reason = str(tool_args.get("reason") or "Customer requested specialist help")
+            self.voice_service.save_analysis(
+                db,
+                call,
+                ticket,
+                CallAnalysisCreate(
+                    summary=f"Escalated ticket {ticket.ticket_number} to a human specialist: {reason[:200]}",
+                    intent=ticket.category or "human_handover",
+                    sentiment="neutral",
+                    resolution="escalated",
+                    escalation_reason=reason[:500],
+                    confidence=0.95,
+                ),
+            )
+        elif tool_name == "create_resolution":
+            call.status = CallStatus.COMPLETED
+            call.ended_at = now
+            call.end_reason = "resolved_by_ai"
+            db.commit()
+            summary = str(
+                tool_args.get("solution_summary")
+                or f"Resolved ticket {ticket.ticket_number} with customer confirmation."
+            )
+            self.voice_service.save_analysis(
+                db,
+                call,
+                ticket,
+                CallAnalysisCreate(
+                    summary=summary[:500],
+                    intent=ticket.category or "payment_deducted_no_order",
+                    sentiment="positive",
+                    resolution="resolved",
+                    solution=summary[:500],
+                    confidence=0.96,
+                ),
+            )
+
+    def _run_gemini_agent_loop(
+        self,
+        db: Session,
+        *,
+        call: Call,
+        ticket: Ticket,
+        rag_chunks: list[dict[str, Any]],
+        history: list[dict[str, str]],
+        customer_text: str,
+        reply_mode: str,
+    ) -> tuple[str | None, list[dict[str, Any]], bool]:
+        """Real multi-turn Gemini 2.5 Flash agent with native tool calling."""
+        system_prompt = self._build_system_prompt(
+            ticket=ticket,
+            rag_chunks=rag_chunks,
+            reply_mode=reply_mode,
+            call=call,
+        )
+        contents = self._build_gemini_contents(history, customer_text)
+        executed_tools: list[dict[str, Any]] = []
+        should_end = False
+
+        for _ in range(4):
+            data = self._call_gemini_api(
+                system_prompt=system_prompt,
+                contents=contents,
+                include_tools=True,
+                temperature=0.45,
+                max_output_tokens=320,
+                timeout=15.0,
+            )
+            if not data:
+                return None, executed_tools, should_end
+
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return None, executed_tools, should_end
+
+            model_content = candidates[0].get("content") or {}
+            parts = model_content.get("parts") or []
+            function_calls = [
+                p["functionCall"]
+                for p in parts
+                if isinstance(p, dict) and p.get("functionCall")
+            ]
+
+            if not function_calls:
+                text_parts = [
+                    p["text"].strip()
+                    for p in parts
+                    if isinstance(p, dict) and p.get("text")
+                ]
+                reply = " ".join(text_parts).strip() or None
+                return reply, executed_tools, should_end
+
+            # Append model turn (with functionCall parts) before sending functionResponse
+            contents.append({"role": "model", "parts": parts})
+            response_parts: list[dict[str, Any]] = []
+
+            for fc in function_calls:
+                t_name = str(fc.get("name") or "").strip()
+                t_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                try:
+                    t_log = self.voice_service.execute_tool(
+                        db, call, ticket, t_name, t_args
+                    )
+                    t_result: dict[str, Any] = t_log.result
+                    executed_tools.append(
+                        {"tool_name": t_log.tool_name, "result": t_result}
+                    )
+                    if t_name in {"escalate_ticket", "create_resolution"}:
+                        self._finalize_call_from_tool(db, call, ticket, t_name, t_args)
+                        should_end = True
+                except Exception as exc:
+                    t_result = {"error": str(exc)}
+                    executed_tools.append(
+                        {"tool_name": t_name, "result": t_result}
+                    )
+
+                response_parts.append(
+                    {
+                        "functionResponse": {
+                            "name": t_name,
+                            "response": {"result": t_result},
+                        }
+                    }
+                )
+
+            contents.append({"role": "user", "parts": response_parts})
+
+        return None, executed_tools, should_end
 
     def converse_turn(
         self,
@@ -626,9 +1025,9 @@ class RAGService:
         is_opening = raw_input in {"", "__start__", "start", "hello_init"}
 
         executed_tools: list[dict[str, Any]] = []
-        rag_query = f"{ticket.original_query} {raw_input}".strip()
+        rag_query = f"{ticket.category or ''} {ticket.original_query} {raw_input}".strip()
         rag_chunks = self.retrieve(
-            db, rag_query, category=ticket.category, top_k=3
+            db, rag_query, category=ticket.category, top_k=4
         )
 
         if is_opening:
@@ -649,7 +1048,20 @@ class RAGService:
             except Exception:
                 cust_name = ticket.guest_name or "there"
 
-            greeting = self._build_greeting(cust_name, ticket, reply_mode)
+            greeting = None
+            reply_source = "fallback"
+            if settings.gemini_api_key:
+                greeting = self._generate_gemini_greeting(
+                    cust_name=cust_name,
+                    ticket=ticket,
+                    rag_chunks=rag_chunks,
+                    reply_mode=reply_mode,
+                )
+                if greeting:
+                    reply_source = "gemini"
+            if not greeting:
+                greeting = self._build_greeting(cust_name, ticket, reply_mode)
+
             self._append_transcript_turn(db, call.id, "agent", greeting, language)
             return {
                 "reply_text": greeting,
@@ -662,6 +1074,7 @@ class RAGService:
                 "tools_executed": executed_tools,
                 "rag_context": rag_chunks,
                 "should_end_call": False,
+                "reply_source": reply_source,
             }
 
         reply_mode = _detect_reply_mode(language, raw_input)
@@ -670,23 +1083,23 @@ class RAGService:
         self._append_transcript_turn(db, call.id, "customer", raw_input, language)
         history = self._get_conversation_history(db, call.id)
 
-        # Check if customer tried to share sensitive card/OTP/PIN
+        # Check if customer tried to share sensitive card/OTP/PIN (hard safety guardrail)
         redacted_input = redact_sensitive_text(raw_input)
         if "[REDACTED" in redacted_input:
             if reply_mode == "hi":
                 reply = (
                     "कृपया रुकें और अपना कार्ड नंबर, पिन, CVV या OTP साझा न करें—मुझे इनकी आवश्यकता नहीं है। "
-                    "कृपया केवल अपना ट्रांज़ैक्शन आईडी, जैसे TXN-1001, या ऑर्डर आईडी बताएं।"
+                    "आप बस अपनी समस्या या ट्रांज़ैक्शन/ऑर्डर आईडी बताएं।"
                 )
             elif reply_mode == "hinglish":
                 reply = (
                     "Kripya ruk jayein aur apna card number, PIN, CVV ya OTP share na karein—mujhe inki zaroorat nahi hai. "
-                    "Sirf apna Transaction ID, jaise TXN-1001, ya Order ID batayein."
+                    "Aap bas apni problem ya Transaction/Order ID batayein."
                 )
             else:
                 reply = (
                     "Please stop and do not share your card number, PIN, CVV, or OTP—I never need those details. "
-                    "Please share only your Transaction ID, like TXN-1001, or your Order ID."
+                    "Just share your issue description or Transaction/Order ID instead."
                 )
             self._append_transcript_turn(db, call.id, "agent", reply, language)
             return {
@@ -700,9 +1113,67 @@ class RAGService:
                 "tools_executed": executed_tools,
                 "rag_context": rag_chunks,
                 "should_end_call": False,
+                "reply_source": "safety_guard",
             }
 
-        # 1. Check if customer asks for a human / escalation
+        # PRIMARY PATH: Real Gemini 2.5 Flash agent with native tool calling!
+        if settings.gemini_api_key:
+            llm_reply, agent_tools, agent_end = self._run_gemini_agent_loop(
+                db,
+                call=call,
+                ticket=ticket,
+                rag_chunks=rag_chunks,
+                history=history[:-1],
+                customer_text=redacted_input,
+                reply_mode=reply_mode,
+            )
+            executed_tools.extend(agent_tools)
+            if llm_reply:
+                self._append_transcript_turn(db, call.id, "agent", llm_reply, language)
+                db.refresh(call)
+                db.refresh(ticket)
+                return {
+                    "reply_text": llm_reply,
+                    "call_id": call.id,
+                    "ticket_id": ticket.id,
+                    "ticket_number": ticket.ticket_number,
+                    "call_status": call.status,
+                    "ticket_status": ticket.status,
+                    "current_step": call.current_step,
+                    "tools_executed": executed_tools,
+                    "rag_context": rag_chunks,
+                    "should_end_call": agent_end,
+                    "reply_source": "gemini",
+                }
+            # If Gemini executed tools but returned empty text, reply from those exact tool results
+            if agent_tools:
+                reply_text = self._build_builtin_rag_reply(
+                    ticket=ticket,
+                    raw_input=redacted_input,
+                    executed_tools=executed_tools,
+                    rag_chunks=rag_chunks,
+                    should_end=agent_end,
+                    user_declined=False,
+                    reply_mode=reply_mode,
+                )
+                self._append_transcript_turn(db, call.id, "agent", reply_text, language)
+                db.refresh(call)
+                db.refresh(ticket)
+                return {
+                    "reply_text": reply_text,
+                    "call_id": call.id,
+                    "ticket_id": ticket.id,
+                    "ticket_number": ticket.ticket_number,
+                    "call_status": call.status,
+                    "ticket_status": ticket.status,
+                    "current_step": call.current_step,
+                    "tools_executed": executed_tools,
+                    "rag_context": rag_chunks,
+                    "should_end_call": agent_end,
+                    "reply_source": "fallback",
+                }
+
+        # OFFLINE / NO-KEY FALLBACK: Deterministic regex + RAG reply (also used when Gemini fails)
         should_end = False
         user_declined = False
         if _is_human_request(raw_input):
@@ -716,26 +1187,12 @@ class RAGService:
             executed_tools.append(
                 {"tool_name": t_log.tool_name, "result": t_log.result}
             )
-            call.status = CallStatus.COMPLETED
-            call.ended_at = now
-            call.end_reason = "escalated_to_human"
-            db.commit()
-            self.voice_service.save_analysis(
-                db,
-                call,
-                ticket,
-                CallAnalysisCreate(
-                    summary=f"Customer requested a human specialist on ticket {ticket.ticket_number}.",
-                    intent="human_handover",
-                    sentiment="neutral",
-                    resolution="escalated",
-                    escalation_reason="Customer asked for a human agent",
-                    confidence=0.98,
-                ),
+            self._finalize_call_from_tool(
+                db, call, ticket, "escalate_ticket", {"reason": "Customer asked for a human agent"}
             )
             should_end = True
 
-        # 2. Extract real spoken or typed Transaction ID / Order ID (strictly requires at least one digit)
+        # Extract real spoken or typed Transaction ID / Order ID (strictly requires at least one digit)
         txn_id = None if should_end else extract_transaction_id(raw_input)
         ord_id = None if should_end else extract_order_id(raw_input)
 
@@ -785,14 +1242,14 @@ class RAGService:
                         {"tool_name": "get_order_status", "result": {"error": str(exc)}}
                     )
 
-        # 3a. Negative response ("no", "nahi", "नहीं", "not resolved") checked BEFORE affirmative!
+        # Negative response ("no", "nahi", "नहीं", "not resolved") checked BEFORE affirmative!
         elif not should_end and _is_negative(raw_input):
             user_declined = True
             if call.current_step in {ConversationStep.GIVE_SOLUTION, ConversationStep.CONFIRM_RESULT}:
                 call.current_step = ConversationStep.UNDERSTAND_ISSUE
                 db.commit()
 
-        # 3b. Affirmative response after a backend check ("yes", "haan", "हाँ", "धन्यवाद")
+        # Affirmative response after a backend check ("yes", "haan", "हाँ", "धन्यवाद")
         elif (
             not should_end
             and call.current_step in {ConversationStep.GIVE_SOLUTION, ConversationStep.CONFIRM_RESULT}
@@ -812,49 +1269,28 @@ class RAGService:
                 executed_tools.append(
                     {"tool_name": t_res.tool_name, "result": t_res.result}
                 )
-                call.status = CallStatus.COMPLETED
-                call.ended_at = now
-                call.end_reason = "resolved_by_ai"
-                db.commit()
-                self.voice_service.save_analysis(
+                self._finalize_call_from_tool(
                     db,
                     call,
                     ticket,
-                    CallAnalysisCreate(
-                        summary=f"Resolved ticket {ticket.ticket_number}: verified payment and confirmed resolution with the customer.",
-                        intent="payment_deducted_no_order",
-                        sentiment="positive",
-                        resolution="resolved",
-                        solution="Payment verified and order status confirmed.",
-                        confidence=0.97,
-                    ),
+                    "create_resolution",
+                    {
+                        "solution_summary": f"Resolved ticket {ticket.ticket_number}: verified payment and confirmed resolution with the customer."
+                    },
                 )
                 should_end = True
             except Exception:
                 pass
 
-        # 4. Generate natural spoken reply via Gemini (with deterministic RAG fallback when offline/no key)
-        llm_reply = self._call_gemini_llm(
+        reply_text = self._build_builtin_rag_reply(
             ticket=ticket,
+            raw_input=redacted_input,
+            executed_tools=executed_tools,
             rag_chunks=rag_chunks,
-            tool_results=executed_tools,
-            history=history[:-1],
-            customer_text=redacted_input,
+            should_end=should_end,
+            user_declined=user_declined,
             reply_mode=reply_mode,
         )
-
-        if llm_reply:
-            reply_text = llm_reply
-        else:
-            reply_text = self._build_builtin_rag_reply(
-                ticket=ticket,
-                raw_input=redacted_input,
-                executed_tools=executed_tools,
-                rag_chunks=rag_chunks,
-                should_end=should_end,
-                user_declined=user_declined,
-                reply_mode=reply_mode,
-            )
 
         self._append_transcript_turn(db, call.id, "agent", reply_text, language)
         db.refresh(call)
@@ -871,6 +1307,7 @@ class RAGService:
             "tools_executed": executed_tools,
             "rag_context": rag_chunks,
             "should_end_call": should_end,
+            "reply_source": "fallback",
         }
 
     def _build_builtin_rag_reply(
